@@ -1,0 +1,6 @@
+{
+  "name": "Nova AI",
+  "description": "An advanced JARVIS-inspired personal AI assistant with adaptive GF & multi-mode personalities, real-time Bangla & English voice, Visual Hub, Sub-Agents, local memory, and smart device controls.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
