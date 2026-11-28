@@ -148,6 +148,39 @@ export interface SystemLogEntry {
   timestamp: string;
 }
 
+export interface JarvisTtsTelemetryEvent {
+  id: string;
+  timestamp: string;
+  latencyMs: number;
+  cached: boolean;
+  status: 'ok' | 'rate_limited' | 'not_configured' | 'error';
+  textLength: number;
+  audioBytes?: number;
+}
+
+export interface JarvisTtsTelemetrySummary {
+  healthStatus: 'nominal' | 'degraded' | 'cooldown' | 'unconfigured' | 'idle';
+  totalRequests: number;
+  cacheHits: number;
+  upstreamRequests: number;
+  errorCount: number;
+  lastLatencyMs: number | null;
+  avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  cacheSize: number;
+  cacheMax: number;
+  cacheEvictions: number;
+  cacheHitRatePercent: number;
+  lastCheckAt: string;
+  voiceLabel?: string;
+  planNotice?: string | null;
+}
+
+export interface JarvisTtsTelemetrySnapshot {
+  summary: JarvisTtsTelemetrySummary;
+  events: JarvisTtsTelemetryEvent[];
+}
+
 export type CharacterVisualMode = 'new' | 'classic';
 
 export type AvatarThemeId = 'celestial-cyan' | 'sakura-rose' | 'obsidian-gold' | 'emerald-aurora';
@@ -165,6 +198,7 @@ export interface ChatMessage {
   actions?: ExecutedAction[];
   imagePreview?: string;
   senderName?: string;
+  personaId?: PersonaId;
 }
 
 export interface DailyPick {

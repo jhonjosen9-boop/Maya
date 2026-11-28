@@ -8,7 +8,6 @@ import {
 } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -20,6 +19,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
   type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -106,6 +106,8 @@ export async function signInWithGooglePopup(): Promise<User> {
 }
 
 export async function signOutFirebase(): Promise<void> {
+  await flushMemorySyncBatch();
+  resetMemorySyncState();
   await firebaseSignOut(auth);
 }
 
@@ -141,12 +143,265 @@ export async function ensureUserProfileDoc(user: User): Promise<void> {
   }
 }
 
+// --- Batched Memory Sync Queue (reduces Firestore write frequency) ---
+const VALID_MEMORY_CATEGORIES: readonly string[] = [
+  'profile',
+  'preference',
+  'routine',
+  'project',
+  'note',
+  'fact',
+];
+const MEMORY_BATCH_CHUNK_SIZE = 450; // Stay safely under Firestore's 500-op batch limit
+const MEMORY_FLUSH_DEBOUNCE_MS = 1600;
+
+type QueuedMemoryOp =
+  | { type: 'upsert'; item: MemoryItem }
+  | { type: 'delete'; memoryId: string };
+
+const knownRemoteMemoryIdsByUid = new Map<string, Set<string>>();
+const pendingMemoryOpsByUid = new Map<string, Map<string, QueuedMemoryOp>>();
+let memoryFlushTimer: number | null = null;
+let memoryFlushInFlight: Promise<number> | null = null;
+let lifecycleListenersRegistered = false;
+
+function getKnownSet(uid: string): Set<string> {
+  let set = knownRemoteMemoryIdsByUid.get(uid);
+  if (!set) {
+    set = new Set<string>();
+    knownRemoteMemoryIdsByUid.set(uid, set);
+  }
+  return set;
+}
+
+function getPendingMap(uid: string): Map<string, QueuedMemoryOp> {
+  let map = pendingMemoryOpsByUid.get(uid);
+  if (!map) {
+    map = new Map<string, QueuedMemoryOp>();
+    pendingMemoryOpsByUid.set(uid, map);
+  }
+  return map;
+}
+
+function ensureLifecycleFlushListeners(): void {
+  if (lifecycleListenersRegistered || typeof window === 'undefined') return;
+  lifecycleListenersRegistered = true;
+
+  const flushOnHide = () => {
+    if (document.visibilityState === 'hidden') {
+      void flushMemorySyncBatch().catch(() => {});
+    }
+  };
+  window.addEventListener('visibilitychange', flushOnHide);
+  window.addEventListener('pagehide', () => {
+    void flushMemorySyncBatch().catch(() => {});
+  });
+}
+
+export function resetMemorySyncState(): void {
+  if (memoryFlushTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(memoryFlushTimer);
+    memoryFlushTimer = null;
+  }
+  pendingMemoryOpsByUid.clear();
+  knownRemoteMemoryIdsByUid.clear();
+}
+
+export function getKnownRemoteMemoryIds(uid: string): Set<string> {
+  return getKnownSet(uid);
+}
+
+function scheduleMemoryBatchFlush(): void {
+  ensureLifecycleFlushListeners();
+  if (typeof window === 'undefined') return;
+  if (memoryFlushTimer !== null) {
+    window.clearTimeout(memoryFlushTimer);
+  }
+  memoryFlushTimer = window.setTimeout(() => {
+    memoryFlushTimer = null;
+    void flushMemorySyncBatch().catch(() => {});
+  }, MEMORY_FLUSH_DEBOUNCE_MS);
+}
+
+export function queueMemoryUpsert(
+  uid: string,
+  item: MemoryItem,
+  options?: { immediate?: boolean }
+): void {
+  const safeContent = item.content.trim().slice(0, 1000);
+  if (!safeContent) return;
+  const docId = sanitizeFirestoreId(item.id);
+  getPendingMap(uid).set(docId, {
+    type: 'upsert',
+    item: { ...item, id: docId, content: safeContent },
+  });
+  if (options?.immediate) {
+    if (memoryFlushTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(memoryFlushTimer);
+      memoryFlushTimer = null;
+    }
+    void flushMemorySyncBatch(uid).catch(() => {});
+  } else {
+    scheduleMemoryBatchFlush();
+  }
+}
+
+export function queueMemoryUpsertsBatch(
+  uid: string,
+  items: MemoryItem[],
+  options?: { immediate?: boolean }
+): void {
+  const map = getPendingMap(uid);
+  let queuedCount = 0;
+  for (const item of items) {
+    const safeContent = item.content.trim().slice(0, 1000);
+    if (!safeContent) continue;
+    const docId = sanitizeFirestoreId(item.id);
+    map.set(docId, {
+      type: 'upsert',
+      item: { ...item, id: docId, content: safeContent },
+    });
+    queuedCount += 1;
+  }
+  if (queuedCount === 0) return;
+
+  if (options?.immediate) {
+    if (memoryFlushTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(memoryFlushTimer);
+      memoryFlushTimer = null;
+    }
+    void flushMemorySyncBatch(uid).catch(() => {});
+  } else {
+    scheduleMemoryBatchFlush();
+  }
+}
+
+export function queueMemoryDelete(
+  uid: string,
+  memoryId: string,
+  options?: { immediate?: boolean }
+): void {
+  const docId = sanitizeFirestoreId(memoryId);
+  const pending = getPendingMap(uid);
+  const known = getKnownSet(uid);
+
+  // If this memory never left the local queue, cancel locally without a network call
+  if (!known.has(docId)) {
+    pending.delete(docId);
+    return;
+  }
+
+  pending.set(docId, { type: 'delete', memoryId: docId });
+  if (options?.immediate) {
+    if (memoryFlushTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(memoryFlushTimer);
+      memoryFlushTimer = null;
+    }
+    void flushMemorySyncBatch(uid).catch(() => {});
+  } else {
+    scheduleMemoryBatchFlush();
+  }
+}
+
+export async function flushMemorySyncBatch(targetUid?: string): Promise<number> {
+  if (memoryFlushInFlight) {
+    await memoryFlushInFlight;
+  }
+
+  const runFlush = async (): Promise<number> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.emailVerified) return 0;
+
+    const uids = targetUid ? [targetUid] : Array.from(pendingMemoryOpsByUid.keys());
+    let totalCommitted = 0;
+
+    for (const uid of uids) {
+      if (uid !== currentUser.uid) continue;
+      const pending = pendingMemoryOpsByUid.get(uid);
+      if (!pending || pending.size === 0) continue;
+
+      const entries = Array.from(pending.entries());
+      pending.clear();
+      const known = getKnownSet(uid);
+
+      for (let i = 0; i < entries.length; i += MEMORY_BATCH_CHUNK_SIZE) {
+        const chunk = entries.slice(i, i + MEMORY_BATCH_CHUNK_SIZE);
+        const batch = writeBatch(db);
+        let chunkOps = 0;
+
+        for (const [docId, op] of chunk) {
+          const ref = doc(db, 'users', uid, 'memories', docId);
+          if (op.type === 'delete') {
+            batch.delete(ref);
+            chunkOps += 1;
+          } else {
+            const safeCategory = VALID_MEMORY_CATEGORIES.includes(op.item.category)
+              ? op.item.category
+              : 'note';
+            const safeContent = op.item.content.trim().slice(0, 1000);
+            if (!safeContent) continue;
+
+            if (known.has(docId)) {
+              batch.update(ref, {
+                category: safeCategory,
+                content: safeContent,
+                pinned: Boolean(op.item.pinned),
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(ref, {
+                uid,
+                category: safeCategory,
+                content: safeContent,
+                pinned: Boolean(op.item.pinned),
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+            chunkOps += 1;
+          }
+        }
+
+        if (chunkOps === 0) continue;
+
+        try {
+          await batch.commit();
+          for (const [docId, op] of chunk) {
+            if (op.type === 'delete') known.delete(docId);
+            else known.add(docId);
+          }
+          totalCommitted += chunkOps;
+        } catch (error) {
+          // Re-queue failed chunk so transient network issues are not lost
+          const targetMap = getPendingMap(uid);
+          for (const [docId, op] of chunk) {
+            if (!targetMap.has(docId)) {
+              targetMap.set(docId, op);
+            }
+          }
+          handleFirestoreError(error, OperationType.WRITE, `users/${uid}/memories`);
+        }
+      }
+    }
+
+    return totalCommitted;
+  };
+
+  memoryFlushInFlight = runFlush().finally(() => {
+    memoryFlushInFlight = null;
+  });
+
+  return memoryFlushInFlight;
+}
+
 export async function loadMemoriesFromFirestore(uid: string): Promise<MemoryItem[]> {
   const colPath = `users/${uid}/memories`;
   try {
     const q = query(collection(db, 'users', uid, 'memories'), orderBy('updatedAt', 'desc'), limit(100));
     const snap = await getDocs(q);
+    const known = getKnownSet(uid);
     return snap.docs.map((d) => {
+      known.add(d.id);
       const data = d.data() as {
         category?: string;
         content?: string;
@@ -175,41 +430,11 @@ export async function loadMemoriesFromFirestore(uid: string): Promise<MemoryItem
 }
 
 export async function syncMemoryToFirestore(uid: string, item: MemoryItem): Promise<void> {
-  const docId = sanitizeFirestoreId(item.id);
-  const path = `users/${uid}/memories/${docId}`;
-  const ref = doc(db, 'users', uid, 'memories', docId);
-  try {
-    const existing = await getDoc(ref);
-    if (!existing.exists()) {
-      await setDoc(ref, {
-        uid,
-        category: item.category,
-        content: item.content.slice(0, 1000),
-        pinned: Boolean(item.pinned),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        category: item.category,
-        content: item.content.slice(0, 1000),
-        pinned: Boolean(item.pinned),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  queueMemoryUpsert(uid, item);
 }
 
 export async function deleteMemoryFromFirestore(uid: string, memoryId: string): Promise<void> {
-  const docId = sanitizeFirestoreId(memoryId);
-  const path = `users/${uid}/memories/${docId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'memories', docId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  queueMemoryDelete(uid, memoryId);
 }
 
 export async function loadChatsFromFirestore(uid: string): Promise<ChatMessage[]> {

@@ -380,7 +380,7 @@ export function setupDeviceBridge(
   });
 
   // WebSocket Device Bridge (/ws/device-bridge) + Dual Upgrade Router
-  const bridgeWss = new WebSocketServer({ noServer: true });
+  const bridgeWss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
   server.on('upgrade', (request, socket, head) => {
     const reqUrl = new URL(request.url || '/', 'http://localhost');

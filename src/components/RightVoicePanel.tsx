@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  Activity,
   AudioLines,
   Bot,
   Camera,
@@ -8,9 +9,11 @@ import {
   CheckCircle2,
   Compass,
   Copy,
+  Database,
   Edit3,
   ExternalLink,
   FileAudio,
+  Gauge,
   History,
   ImagePlus,
   Loader2,
@@ -21,6 +24,7 @@ import {
   Paperclip,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Sparkles,
@@ -35,6 +39,7 @@ import {
   ChatModelTier,
   CompanionState,
   ExecutedAction,
+  JarvisTtsTelemetrySnapshot,
   PersonaProfile,
   SubAgentTask,
   SystemLogEntry,
@@ -86,6 +91,8 @@ interface RightVoicePanelProps {
   onSaveNote: (name: string, content: string) => void;
   onSpeakMessage: (text: string) => void;
   onTriggerBriefing?: () => void;
+  jarvisTelemetry?: JarvisTtsTelemetrySnapshot | null;
+  onRefreshJarvisTelemetry?: () => void;
 }
 
 export function RightVoicePanel({
@@ -132,6 +139,8 @@ export function RightVoicePanel({
   onSaveNote,
   onSpeakMessage,
   onTriggerBriefing,
+  jarvisTelemetry,
+  onRefreshJarvisTelemetry,
 }: RightVoicePanelProps) {
   const [tab, setTab] = useState<'chats' | 'logs' | 'notes' | 'tasks' | 'vox'>('chats');
   const [expanded, setExpanded] = useState(false);
@@ -606,9 +615,154 @@ export function RightVoicePanel({
       )}
 
       {tab === 'logs' && (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-2">
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
+          {(persona.id === 'jarvis' ||
+            (jarvisTelemetry && jarvisTelemetry.summary.totalRequests > 0)) && (
+            <div className="p-2.5 rounded-lg bg-[#08121D] border border-cyan-500/25 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Activity className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span className="text-[11px] font-semibold text-cyan-200 truncate">
+                    JARVIS · ElevenLabs TTS Telemetry
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {jarvisTelemetry ? (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono uppercase border ${
+                        jarvisTelemetry.summary.healthStatus === 'nominal'
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : jarvisTelemetry.summary.healthStatus === 'degraded' ||
+                              jarvisTelemetry.summary.healthStatus === 'unconfigured'
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            : jarvisTelemetry.summary.healthStatus === 'cooldown'
+                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                              : 'bg-slate-500/15 text-slate-300 border-slate-500/30'
+                      }`}
+                    >
+                      {jarvisTelemetry.summary.healthStatus}
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-slate-500/15 text-slate-400 border border-slate-500/25">
+                      IDLE
+                    </span>
+                  )}
+                  {onRefreshJarvisTelemetry && (
+                    <button
+                      type="button"
+                      onClick={onRefreshJarvisTelemetry}
+                      title="Refresh JARVIS TTS Telemetry"
+                      className="p-1 rounded bg-white/[0.04] hover:bg-cyan-500/15 text-slate-400 hover:text-cyan-300 transition-colors"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {jarvisTelemetry ? (
+                <>
+                  <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                    <div className="p-1.5 rounded bg-[#050B12] border border-white/[0.06]">
+                      <div className="flex items-center gap-1 text-slate-400">
+                        <Gauge className="w-2.5 h-2.5 text-cyan-400" />
+                        <span>Latency</span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-slate-100">
+                        {jarvisTelemetry.summary.lastLatencyMs !== null
+                          ? `${jarvisTelemetry.summary.lastLatencyMs}ms`
+                          : '—'}
+                      </div>
+                      <div className="text-[9px] font-mono text-slate-500">
+                        avg {jarvisTelemetry.summary.avgLatencyMs ?? '—'} · p95{' '}
+                        {jarvisTelemetry.summary.p95LatencyMs ?? '—'}
+                      </div>
+                    </div>
+
+                    <div className="p-1.5 rounded bg-[#050B12] border border-white/[0.06]">
+                      <div className="flex items-center gap-1 text-slate-400">
+                        <Database className="w-2.5 h-2.5 text-cyan-400" />
+                        <span>LRU Cache</span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-slate-100">
+                        {jarvisTelemetry.summary.cacheSize}/{jarvisTelemetry.summary.cacheMax}
+                      </div>
+                      <div className="text-[9px] font-mono text-slate-500">
+                        {jarvisTelemetry.summary.cacheEvictions} evicted
+                      </div>
+                    </div>
+
+                    <div className="p-1.5 rounded bg-[#050B12] border border-white/[0.06]">
+                      <div className="flex items-center gap-1 text-slate-400">
+                        <Volume2 className="w-2.5 h-2.5 text-cyan-400" />
+                        <span>Hit Rate</span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-emerald-300">
+                        {jarvisTelemetry.summary.cacheHitRatePercent}%
+                      </div>
+                      <div className="text-[9px] font-mono text-slate-500">
+                        {jarvisTelemetry.summary.cacheHits}/{jarvisTelemetry.summary.totalRequests} reqs
+                      </div>
+                    </div>
+                  </div>
+
+                  {jarvisTelemetry.events.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                      <div className="flex items-center justify-between text-[9px] font-mono text-slate-500">
+                        <span>RECENT BACKEND LATENCY</span>
+                        <span>
+                          Check{' '}
+                          {new Date(jarvisTelemetry.summary.lastCheckAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <div className="space-y-1 max-h-28 overflow-y-auto">
+                        {jarvisTelemetry.events.slice(0, 6).map((evt) => (
+                          <div
+                            key={evt.id}
+                            className="flex items-center justify-between gap-2 px-1.5 py-1 rounded bg-[#050B12]/80 border border-white/[0.04] font-mono text-[10px]"
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1 rounded text-[9px] ${
+                                  evt.cached
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : evt.status === 'ok'
+                                      ? 'bg-cyan-500/15 text-cyan-300'
+                                      : 'bg-rose-500/15 text-rose-300'
+                                }`}
+                              >
+                                {evt.cached ? 'LRU HIT' : evt.status === 'ok' ? 'API' : evt.status.toUpperCase()}
+                              </span>
+                              <span className="text-slate-200">{evt.latencyMs}ms</span>
+                              <span className="text-slate-500 truncate">{evt.textLength}ch</span>
+                            </div>
+                            <span className="text-slate-500 text-[9px] shrink-0">
+                              {new Date(evt.timestamp).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-[10px] text-slate-400">
+                  Automated latency monitor armed for JARVIS Mode. Speak or send a prompt in JARVIS mode to record metrics.
+                </p>
+              )}
+            </div>
+          )}
+
           {logs.length === 0 ? (
-            <p className="text-xs text-slate-500 text-center py-8">No system events logged yet.</p>
+            <p className="text-xs text-slate-500 text-center py-6">No system events logged yet.</p>
           ) : (
             logs.map((entry) => (
               <div

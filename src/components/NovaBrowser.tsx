@@ -9,6 +9,7 @@ import {
   Globe,
   Home,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -30,7 +31,7 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import { BrowserSiteMode, BrowserTab, CompanionState, PersonaProfile, QuickMessageDraft } from '../types/stonic';
+import { BrowserTab, CompanionState, PersonaProfile, QuickMessageDraft } from '../types/stonic';
 
 interface NovaBrowserProps {
   isOpen: boolean;
@@ -52,6 +53,7 @@ interface NovaBrowserProps {
   onCloseTab: (tabId: string) => void;
   onReorderTabs: (fromIndex: number, toIndex: number) => void;
   onNavigate: (urlOrSite: string, query?: string) => void;
+  onUpdateTabTitle: (tabId: string, title: string) => void;
   onSearchYouTube: (query: string) => void;
   onSelectYouTubeVideo: (videoId: string, title?: string) => void;
   onBack: () => void;
@@ -62,14 +64,50 @@ interface NovaBrowserProps {
   onAskNovaAboutPage: (prompt: string) => void;
 }
 
-const BOOKMARKS: Array<{ id: BrowserSiteMode; label: string; url: string }> = [
-  { id: 'youtube', label: 'YouTube', url: 'https://www.youtube.com' },
-  { id: 'facebook', label: 'Facebook', url: 'https://www.facebook.com' },
-  { id: 'whatsapp', label: 'WhatsApp', url: 'https://web.whatsapp.com' },
-  { id: 'instagram', label: 'Instagram', url: 'https://www.instagram.com' },
-  { id: 'spotify', label: 'Spotify', url: 'https://open.spotify.com' },
-  { id: 'web', label: 'Google', url: 'https://www.google.com' },
+interface BookmarkItem {
+  label: string;
+  url: string;
+}
+
+const BOOKMARKS_STORAGE_KEY = 'nova_browser_bookmarks';
+
+const DEFAULT_BOOKMARKS: BookmarkItem[] = [
+  { label: 'Google', url: 'https://www.google.com' },
+  { label: 'Wikipedia', url: 'https://en.wikipedia.org' },
+  { label: 'GitHub', url: 'https://github.com' },
+  { label: 'BBC News', url: 'https://www.bbc.com/news' },
+  { label: 'Hacker News', url: 'https://news.ycombinator.com' },
+  { label: 'MDN Docs', url: 'https://developer.mozilla.org' },
+  { label: 'YouTube', url: 'https://www.youtube.com' },
+  { label: 'WhatsApp', url: 'https://web.whatsapp.com' },
+  { label: 'Facebook', url: 'https://www.facebook.com' },
+  { label: 'Spotify', url: 'https://open.spotify.com' },
 ];
+
+function normalizeBookmarkUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function loadSavedBookmarks(): BookmarkItem[] {
+  try {
+    if (typeof window === 'undefined') return DEFAULT_BOOKMARKS;
+    const raw = window.localStorage.getItem(BOOKMARKS_STORAGE_KEY);
+    if (!raw) return DEFAULT_BOOKMARKS;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return DEFAULT_BOOKMARKS;
+    const valid = parsed.filter(
+      (b): b is BookmarkItem =>
+        Boolean(b) &&
+        typeof b === 'object' &&
+        typeof (b as BookmarkItem).label === 'string' &&
+        typeof (b as BookmarkItem).url === 'string' &&
+        /^https?:\/\//i.test((b as BookmarkItem).url)
+    );
+    return valid.length > 0 ? valid : DEFAULT_BOOKMARKS;
+  } catch {
+    return DEFAULT_BOOKMARKS;
+  }
+}
 
 export function NovaBrowser({
   isOpen,
@@ -91,6 +129,7 @@ export function NovaBrowser({
   onCloseTab,
   onReorderTabs,
   onNavigate,
+  onUpdateTabTitle,
   onSearchYouTube,
   onSelectYouTubeVideo,
   onBack,
@@ -102,6 +141,8 @@ export function NovaBrowser({
 }: NovaBrowserProps) {
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const [addressInput, setAddressInput] = useState(activeTab?.url || 'nova://home');
+  const [homeSearchInput, setHomeSearchInput] = useState('');
+  const [homeSearchTarget, setHomeSearchTarget] = useState<'web' | 'youtube'>('web');
   const [ytSearchInput, setYtSearchInput] = useState(activeTab?.query || '');
   const [siteSearchInput, setSiteSearchInput] = useState(activeTab?.query || '');
   const [waRecipient, setWaRecipient] = useState('');
@@ -111,6 +152,9 @@ export function NovaBrowser({
   const [failedVideoIds, setFailedVideoIds] = useState<Record<string, boolean>>({});
   const [ytFallbackNote, setYtFallbackNote] = useState<string | null>(null);
   const [webViewMode, setWebViewMode] = useState<'live' | 'reader'>('live');
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>(loadSavedBookmarks);
+  const [iframeLoading, setIframeLoading] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [maximized, setMaximized] = useState(false);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [shouldRender, setShouldRender] = useState(isOpen);
@@ -120,6 +164,8 @@ export function NovaBrowser({
 
   const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const addressInputRef = useRef<HTMLInputElement | null>(null);
+  const browserContainerRef = useRef<HTMLDivElement | null>(null);
   const draggedTabIdxRef = useRef<number | null>(null);
   const dragStateRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
     null
@@ -153,6 +199,16 @@ export function NovaBrowser({
   }, [isOpen]);
 
   useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(bookmarks));
+      }
+    } catch {
+      // ignore localStorage quota errors
+    }
+  }, [bookmarks]);
+
+  useEffect(() => {
     if (activeTab) {
       setAddressInput(activeTab.url || 'nova://home');
       setYtSearchInput(activeTab.query || '');
@@ -162,17 +218,28 @@ export function NovaBrowser({
       if (
         activeTab.siteMode === 'facebook' ||
         activeTab.siteMode === 'instagram' ||
-        activeTab.siteMode === 'spotify' ||
-        activeTab.proxySupported === false
+        activeTab.siteMode === 'spotify'
       ) {
         setWebViewMode('reader');
+        setIframeLoading(false);
       } else {
         setWebViewMode('live');
+        if (activeTab.siteMode === 'web' && activeTab.url.startsWith('http')) {
+          setIframeLoading(true);
+        } else {
+          setIframeLoading(false);
+        }
       }
     }
-  }, [activeTab?.id, activeTab?.url, activeTab?.query, activeTab?.siteMode, activeTab?.proxySupported, activeTab]);
+  }, [activeTab?.id, activeTab?.url, activeTab?.query, activeTab?.siteMode]);
 
-  // Listen for sandboxed web-proxy navigation events & YouTube IFrame embed errors
+  useEffect(() => {
+    if (!iframeLoading) return;
+    const timer = window.setTimeout(() => setIframeLoading(false), 12000);
+    return () => window.clearTimeout(timer);
+  }, [iframeLoading]);
+
+  // Listen for sandboxed web-proxy navigation/title events & YouTube IFrame embed errors
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       const data = ev.data;
@@ -180,6 +247,14 @@ export function NovaBrowser({
         const nextUrl = String(data.url || '').trim();
         if (/^https?:\/\//i.test(nextUrl)) {
           onNavigate(nextUrl);
+        }
+        return;
+      }
+
+      if (data && typeof data === 'object' && data.type === 'nova_proxy_title') {
+        const nextTitle = String(data.title || '').trim();
+        if (nextTitle && activeTab?.id) {
+          onUpdateTabTitle(activeTab.id, nextTitle);
         }
         return;
       }
@@ -214,7 +289,36 @@ export function NovaBrowser({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeTab?.siteMode, activeTab?.activeVideoId, activeTab?.youtubeResults, failedVideoIds, onNavigate, onSelectYouTubeVideo]);
+  }, [activeTab?.id, activeTab?.siteMode, activeTab?.activeVideoId, activeTab?.youtubeResults, failedVideoIds, onNavigate, onSelectYouTubeVideo, onUpdateTabTitle]);
+
+  // Desktop browser keyboard shortcuts while browser window is open
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        addressInputRef.current?.focus();
+        addressInputRef.current?.select();
+      } else if (
+        mod &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 't' &&
+        browserContainerRef.current?.contains(document.activeElement)
+      ) {
+        e.preventDefault();
+        onNewTab('home');
+      } else if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        onBack();
+      } else if (e.altKey && e.key === 'ArrowRight') {
+        e.preventDefault();
+        onForward();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onBack, onForward, onNewTab]);
 
   // Execute voice/tool triggered playback & scroll controls inside floating Browser popup
   useEffect(() => {
@@ -283,6 +387,18 @@ export function NovaBrowser({
     onNavigate(addressInput.trim());
   };
 
+  const handleHomeSearchSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const q = homeSearchInput.trim();
+    if (!q) return;
+    if (homeSearchTarget === 'youtube') {
+      onSearchYouTube(q);
+    } else {
+      onNavigate(q);
+    }
+    setHomeSearchInput('');
+  };
+
   const handleYouTubeSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!ytSearchInput.trim()) return;
@@ -328,6 +444,51 @@ export function NovaBrowser({
         ? activeTab.url
         : 'https://www.google.com';
 
+  const canBookmark = /^https?:\/\//i.test(activeTab.url);
+  const isBookmarked =
+    canBookmark &&
+    bookmarks.some((b) => normalizeBookmarkUrl(b.url) === normalizeBookmarkUrl(activeTab.url));
+
+  const toggleBookmark = () => {
+    if (!canBookmark) return;
+    const norm = normalizeBookmarkUrl(activeTab.url);
+    setBookmarks((prev) => {
+      if (prev.some((b) => normalizeBookmarkUrl(b.url) === norm)) {
+        return prev.filter((b) => normalizeBookmarkUrl(b.url) !== norm);
+      }
+      let fallbackLabel = activeTab.title || 'Bookmark';
+      try {
+        if (!activeTab.title || activeTab.title === activeTab.url) {
+          fallbackLabel = new URL(activeTab.url).hostname.replace(/^www\./, '');
+        }
+      } catch {
+        // ignore URL parse error
+      }
+      return [{ label: fallbackLabel.slice(0, 26), url: activeTab.url }, ...prev];
+    });
+  };
+
+  const removeBookmark = (targetUrl: string) => {
+    const norm = normalizeBookmarkUrl(targetUrl);
+    setBookmarks((prev) => prev.filter((b) => normalizeBookmarkUrl(b.url) !== norm));
+  };
+
+  const handleReload = () => {
+    setReloadNonce((n) => n + 1);
+    if (webViewMode === 'live' && activeTab.url.startsWith('http')) {
+      setIframeLoading(true);
+    }
+    onReload();
+  };
+
+  const isFullBleedLive =
+    (activeTab.siteMode === 'facebook' ||
+      activeTab.siteMode === 'instagram' ||
+      activeTab.siteMode === 'spotify' ||
+      activeTab.siteMode === 'web') &&
+    webViewMode === 'live' &&
+    activeTab.url.startsWith('http');
+
   return (
     <div
       className={`fixed inset-0 z-50 pointer-events-none flex items-center justify-center p-3 pt-14 sm:p-6 sm:pt-16 transition-opacity duration-300 ease-out ${
@@ -353,6 +514,7 @@ export function NovaBrowser({
       >
         {/* Draggable Desktop Browser Frame */}
         <div
+          ref={browserContainerRef}
           className={`${
             isOpen ? 'pointer-events-auto' : 'pointer-events-none'
           } bg-[#0D131E] border rounded-xl flex flex-col overflow-hidden transition-[width,height,border-color,box-shadow] duration-200 ${
@@ -571,12 +733,14 @@ export function NovaBrowser({
             </button>
             <button
               type="button"
-              onClick={onReload}
+              onClick={handleReload}
               title="Reload"
               className="p-1.5 rounded-full hover:bg-white/10 text-slate-200"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${activeTab.loading ? 'animate-spin text-cyan-300' : ''}`}
+                className={`w-3.5 h-3.5 ${
+                  activeTab.loading || iframeLoading ? 'animate-spin text-cyan-300' : ''
+                }`}
               />
             </button>
             <button
@@ -591,20 +755,57 @@ export function NovaBrowser({
 
           <form onSubmit={handleAddressSubmit} className="flex-1 min-w-0">
             <div className="flex items-center gap-2 bg-[#101622] border border-white/[0.08] rounded-full px-3.5 py-1.5 focus-within:border-cyan-400/50">
-              <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              {activeTab.url.startsWith('https://') ? (
+                <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              ) : (
+                <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
               <input
+                ref={addressInputRef}
                 type="text"
                 value={addressInput}
                 onChange={(e) => setAddressInput(e.target.value)}
-                placeholder="Search web or enter URL (youtube.com, facebook.com, web.whatsapp.com)..."
+                onFocus={(e) => e.currentTarget.select()}
+                placeholder="Search Google or enter any website URL (wikipedia.org, github.com, youtube.com)..."
                 className="flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none min-w-0"
               />
-              <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <Star className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <button
+                type="submit"
+                title="Go / Search"
+                className="p-0.5 rounded-full text-slate-400 hover:text-cyan-300 shrink-0"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleBookmark}
+                disabled={!canBookmark}
+                title={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+                className="p-0.5 rounded-full disabled:opacity-30 text-slate-400 hover:text-amber-300 shrink-0"
+              >
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    isBookmarked ? 'fill-amber-400 text-amber-400' : ''
+                  }`}
+                />
+              </button>
             </div>
           </form>
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                onAskNovaAboutPage(
+                  `Summarize or help me with this page (${activeTab.title} - ${activeTab.url})${activeTab.webSummary ? `: ${activeTab.webSummary}` : ''}`
+                )
+              }
+              title={`Ask ${persona.name} about this page`}
+              className="px-2 py-1.5 rounded-full bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-[11px] font-medium text-cyan-200 flex items-center gap-1"
+            >
+              <Sparkles className="w-3 h-3 text-cyan-300" />
+              <span className="hidden lg:inline">Ask {persona.name}</span>
+            </button>
             <button
               type="button"
               onClick={() => onSendToPc(externalLaunchUrl)}
@@ -626,16 +827,65 @@ export function NovaBrowser({
           </div>
         </div>
 
-        {/* 3. Scrollable Content Area */}
-        <div ref={scrollBodyRef} className="flex-1 overflow-y-auto p-4 space-y-4 bg-[#0B1019]">
-          {activeTab.loading && (
+        {/* 2b. Chrome-Style Bookmarks Bar */}
+        <div className="px-3 py-1 bg-[#161D2A] border-b border-white/[0.06] flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
+          {bookmarks.map((bm) => {
+            const activeBm = normalizeBookmarkUrl(bm.url) === normalizeBookmarkUrl(activeTab.url);
+            return (
+              <div
+                key={bm.url}
+                className={`group flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] shrink-0 transition-colors ${
+                  activeBm
+                    ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-400/30'
+                    : 'text-slate-300 hover:text-white hover:bg-white/[0.06] border border-transparent'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onNavigate(bm.url)}
+                  title={bm.url}
+                  className="flex items-center gap-1.5 max-w-[130px]"
+                >
+                  <Globe className="w-3 h-3 text-cyan-400/80 shrink-0" />
+                  <span className="truncate">{bm.label}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => removeBookmark(bm.url)}
+                  aria-label={`Remove ${bm.label}`}
+                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-white transition-opacity"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Loading Progress Indicator */}
+        {(activeTab.loading || iframeLoading) && (
+          <div className="h-[2px] w-full bg-cyan-500/15 overflow-hidden shrink-0">
+            <div className="h-full w-1/2 bg-gradient-to-r from-transparent via-cyan-400 to-transparent animate-[pulse_1.1s_ease-in-out_infinite]" />
+          </div>
+        )}
+
+        {/* 3. Scrollable / Full-Bleed Content Area */}
+        <div
+          ref={scrollBodyRef}
+          className={
+            isFullBleedLive
+              ? 'flex-1 flex flex-col min-h-0 overflow-hidden bg-[#0B1019]'
+              : 'flex-1 overflow-y-auto p-4 space-y-4 bg-[#0B1019]'
+          }
+        >
+          {activeTab.loading && !isFullBleedLive && (
             <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-cyan-500/10 border border-cyan-500/25 text-xs text-cyan-200">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>Loading {activeTab.title || activeTab.url}...</span>
             </div>
           )}
 
-          {activeTab.error && (
+          {activeTab.error && !isFullBleedLive && (
             <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200">
               {activeTab.error}
             </div>
@@ -645,41 +895,92 @@ export function NovaBrowser({
           {activeTab.siteMode === 'home' && (
             <div className="space-y-4">
               <div className="p-5 rounded-xl bg-[#101826] border border-white/[0.08]">
-                <div className="text-sm font-display font-semibold text-slate-100">
-                  {persona.name} Personal Browser
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-display font-semibold text-slate-100">
+                      {persona.name} Desktop Browser
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Search the live web, open any website, stream YouTube, or jump to bookmarks.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 bg-[#090F18] border border-white/10 rounded-full p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setHomeSearchTarget('web')}
+                      className={`px-2.5 py-1 rounded-full transition-colors ${
+                        homeSearchTarget === 'web'
+                          ? 'bg-cyan-500 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Web Search
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHomeSearchTarget('youtube')}
+                      className={`px-2.5 py-1 rounded-full transition-colors ${
+                        homeSearchTarget === 'youtube'
+                          ? 'bg-rose-500 text-white font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      YouTube
+                    </button>
+                  </div>
                 </div>
-                <p className="text-xs text-slate-400 mt-1">
-                  Search &amp; play YouTube music, open Facebook, send WhatsApp messages, or browse the web directly inside this window.
-                </p>
-                <form onSubmit={handleYouTubeSubmit} className="mt-3 flex gap-2">
-                  <input
-                    type="text"
-                    value={ytSearchInput}
-                    onChange={(e) => setYtSearchInput(e.target.value)}
-                    placeholder="Search any song or video on YouTube..."
-                    className="flex-1 bg-[#070B12] border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/50"
-                  />
+                <form onSubmit={handleHomeSearchSubmit} className="mt-3.5 flex gap-2">
+                  <div className="flex-1 flex items-center gap-2 bg-[#070B12] border border-white/10 rounded-xl px-3 py-2 focus-within:border-cyan-400/50">
+                    <Search className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <input
+                      type="text"
+                      value={homeSearchInput}
+                      onChange={(e) => setHomeSearchInput(e.target.value)}
+                      placeholder={
+                        homeSearchTarget === 'youtube'
+                          ? 'Search any song or video on YouTube...'
+                          : 'Search Google or enter URL (e.g. wikipedia.org, bbc.com)...'
+                      }
+                      className="flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none min-w-0"
+                    />
+                  </div>
                   <button
                     type="submit"
-                    className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      homeSearchTarget === 'youtube'
+                        ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                        : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
+                    }`}
                   >
-                    <Play className="w-3.5 h-3.5" />
-                    <span>Play YouTube</span>
+                    {homeSearchTarget === 'youtube' ? (
+                      <>
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Play YouTube</span>
+                      </>
+                    ) : (
+                      <>
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Search Web</span>
+                      </>
+                    )}
                   </button>
                 </form>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {BOOKMARKS.map((bm) => (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                {bookmarks.map((bm) => (
                   <button
-                    key={bm.label}
+                    key={bm.url}
                     type="button"
                     onClick={() => onNavigate(bm.url)}
                     className="p-3 rounded-xl bg-[#101826] hover:bg-[#162133] border border-white/[0.07] hover:border-cyan-400/35 text-left transition-colors"
                   >
-                    <div className="text-xs font-semibold text-slate-100">{bm.label}</div>
-                    <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                      {bm.url.replace('https://', '')}
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
+                      <Globe className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span className="truncate">{bm.label}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-1 truncate">
+                      {bm.url.replace(/^https?:\/\//, '')}
                     </div>
                   </button>
                 ))}
@@ -966,68 +1267,108 @@ export function NovaBrowser({
             activeTab.siteMode === 'instagram' ||
             activeTab.siteMode === 'spotify' ||
             activeTab.siteMode === 'web') && (
-            <div className="space-y-3 h-full flex flex-col">
-              <div className="flex flex-wrap items-center gap-2">
-                <form onSubmit={handleSiteSearchSubmit} className="flex-1 min-w-[200px] flex gap-2">
-                  <input
-                    type="text"
-                    value={siteSearchInput}
-                    onChange={(e) => setSiteSearchInput(e.target.value)}
-                    placeholder={
-                      activeTab.siteMode === 'facebook'
-                        ? 'Search Facebook pages, videos, or posts...'
-                        : activeTab.siteMode === 'instagram'
-                          ? 'Search Instagram accounts or reels...'
-                          : 'Search Google, Wikipedia, or enter query...'
-                    }
-                    className="flex-1 bg-[#141B27] border border-white/10 rounded-full px-3.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/50"
-                  />
-                  <button
-                    type="submit"
-                    className="px-4 py-1.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/35 text-xs font-medium text-cyan-200 whitespace-nowrap shrink-0"
-                  >
-                    Browse
-                  </button>
-                </form>
+            <div className={isFullBleedLive ? 'flex-1 flex flex-col min-h-0' : 'space-y-3 flex flex-col'}>
+              {/* Mode / Quick Bar */}
+              <div
+                className={
+                  isFullBleedLive
+                    ? 'px-3 py-1.5 bg-[#121926] border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2 shrink-0'
+                    : 'flex flex-wrap items-center gap-2'
+                }
+              >
+                {!isFullBleedLive && (
+                  <form onSubmit={handleSiteSearchSubmit} className="flex-1 min-w-[200px] flex gap-2">
+                    <input
+                      type="text"
+                      value={siteSearchInput}
+                      onChange={(e) => setSiteSearchInput(e.target.value)}
+                      placeholder={
+                        activeTab.siteMode === 'facebook'
+                          ? 'Search Facebook pages, videos, or posts...'
+                          : activeTab.siteMode === 'instagram'
+                            ? 'Search Instagram accounts or reels...'
+                            : 'Search Google, Wikipedia, or enter query...'
+                      }
+                      className="flex-1 bg-[#141B27] border border-white/10 rounded-full px-3.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/50"
+                    />
+                    <button
+                      type="submit"
+                      className="px-4 py-1.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/35 text-xs font-medium text-cyan-200 whitespace-nowrap shrink-0"
+                    >
+                      Browse
+                    </button>
+                  </form>
+                )}
 
-                {/* Chrome / Firefox Mode Toggle: Live Web vs AI Reader + Real Browser Launch */}
-                <div className="flex items-center gap-1 bg-[#141B27] border border-white/10 rounded-full p-0.5 text-[11px] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setWebViewMode('live')}
-                    className={`px-2.5 py-1 rounded-full transition-colors ${
-                      webViewMode === 'live'
-                        ? 'bg-cyan-500 text-slate-950 font-semibold'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
+                {isFullBleedLive && activeTab.siteMode === 'facebook' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { label: 'Feed', url: 'https://www.facebook.com' },
+                      { label: 'Watch / Reels', url: 'https://www.facebook.com/watch' },
+                      { label: 'Marketplace', url: 'https://www.facebook.com/marketplace' },
+                      { label: 'Groups', url: 'https://www.facebook.com/groups' },
+                    ].map((fb) => (
+                      <button
+                        key={fb.label}
+                        type="button"
+                        onClick={() => onNavigate(fb.url, `Facebook ${fb.label}`)}
+                        className="px-2 py-0.5 rounded bg-sky-500/10 hover:bg-sky-500/20 border border-sky-400/30 text-[11px] font-mono text-sky-200"
+                      >
+                        {fb.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {isFullBleedLive && activeTab.siteMode !== 'facebook' && (
+                  <div className="text-[11px] text-slate-400 truncate max-w-[320px]">
+                    {activeTab.title || activeTab.url}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 shrink-0 ml-auto">
+                  {/* Chrome / Firefox Mode Toggle: Live Web vs AI Reader + Real Browser Launch */}
+                  <div className="flex items-center gap-1 bg-[#141B27] border border-white/10 rounded-full p-0.5 text-[11px] shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWebViewMode('live');
+                        if (activeTab.url.startsWith('http')) setIframeLoading(true);
+                      }}
+                      className={`px-2.5 py-0.5 rounded-full transition-colors ${
+                        webViewMode === 'live'
+                          ? 'bg-cyan-500 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Live Web
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWebViewMode('reader')}
+                      className={`px-2.5 py-0.5 rounded-full transition-colors ${
+                        webViewMode === 'reader'
+                          ? 'bg-cyan-500 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      AI Reader
+                    </button>
+                  </div>
+
+                  <a
+                    href={externalLaunchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
                   >
-                    Live Browser
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setWebViewMode('reader')}
-                    className={`px-2.5 py-1 rounded-full transition-colors ${
-                      webViewMode === 'reader'
-                        ? 'bg-cyan-500 text-slate-950 font-semibold'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    AI Reader
-                  </button>
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open Real Browser</span>
+                  </a>
                 </div>
-
-                <a
-                  href={externalLaunchUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-1.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>Open Real Browser</span>
-                </a>
               </div>
 
-              {activeTab.siteMode === 'facebook' && (
+              {!isFullBleedLive && activeTab.siteMode === 'facebook' && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
                     { label: 'Feed', url: 'https://www.facebook.com' },
@@ -1048,13 +1389,16 @@ export function NovaBrowser({
               )}
 
               {webViewMode === 'live' && activeTab.url.startsWith('http') ? (
-                <div className="flex-1 min-h-[380px] rounded-xl overflow-hidden border border-cyan-500/25 bg-white">
+                <div className="flex-1 min-h-0 flex flex-col bg-white">
                   <iframe
-                    key={activeTab.url}
-                    src={`/api/browser/proxy?url=${encodeURIComponent(activeTab.url)}`}
+                    key={`${activeTab.id}-${activeTab.url}-${reloadNonce}`}
+                    src={`/api/browser/proxy?url=${encodeURIComponent(activeTab.url)}${
+                      reloadNonce > 0 ? `&_r=${reloadNonce}` : ''
+                    }`}
+                    onLoad={() => setIframeLoading(false)}
                     sandbox="allow-scripts allow-forms allow-popups"
                     title={activeTab.title || activeTab.url}
-                    className="w-full h-full min-h-[380px] border-0"
+                    className="flex-1 w-full h-full border-0 bg-white"
                   />
                 </div>
               ) : (

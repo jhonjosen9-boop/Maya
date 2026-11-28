@@ -48,6 +48,75 @@
   background: rgba(148, 163, 184, 0.35);
 }
 
+@keyframes hudNodeEnter {
+  0% {
+    opacity: 0;
+    transform: translateX(-14px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes hudTraceDraw {
+  0% {
+    opacity: 0;
+    stroke-dashoffset: 120;
+  }
+  100% {
+    opacity: 0.85;
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes hudStageEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.965);
+    filter: brightness(0.85);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes hudTerminalPulse {
+  0% {
+    opacity: 0;
+    transform: translateY(-50%) scale(0.5);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-50%) scale(1.35);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(-50%) scale(1);
+  }
+}
+
+.animate-hud-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hudNodeEnter 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-hud-trace {
+  stroke-dasharray: 120;
+  animation: hudTraceDraw 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-hud-stage {
+  animation: hudStageEnter 500ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-hud-terminal {
+  animation: hudTerminalPulse 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

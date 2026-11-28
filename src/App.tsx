@@ -48,6 +48,9 @@ import {
   DevicePlatform,
   ExecutedAction,
   GroundingSource,
+  JarvisTtsTelemetryEvent,
+  JarvisTtsTelemetrySnapshot,
+  JarvisTtsTelemetrySummary,
   MemoryCategory,
   MemoryItem,
   NovaSettings,
@@ -101,14 +104,18 @@ import { TopPinnedAiOrb } from './components/TopPinnedAiOrb';
 import { StudioModal } from './components/studio/StudioModal';
 import {
   auth,
-  deleteMemoryFromFirestore,
   ensureUserProfileDoc,
+  flushMemorySyncBatch,
+  getKnownRemoteMemoryIds,
   loadChatsFromFirestore,
   loadMemoriesFromFirestore,
+  queueMemoryDelete,
+  queueMemoryUpsert,
+  queueMemoryUpsertsBatch,
+  sanitizeFirestoreId,
   saveChatToFirestore,
   signInWithGooglePopup,
   signOutFirebase,
-  syncMemoryToFirestore,
 } from './lib/firebase';
 
 type HardwareControlAction =
@@ -555,10 +562,21 @@ export default function App() {
     return Boolean(saved.faceLockEnabled);
   });
 
+  const [hudEntranceEpoch, setHudEntranceEpoch] = useState(0);
+  const prevHudGateRef = useRef({ splash: showSplash, locked: isLocked });
+  useEffect(() => {
+    const prev = prevHudGateRef.current;
+    if ((prev.splash && !showSplash) || (prev.locked && !isLocked)) {
+      setHudEntranceEpoch((e) => e + 1);
+    }
+    prevHudGateRef.current = { splash: showSplash, locked: isLocked };
+  }, [showSplash, isLocked]);
+
   const [targetAgent, setTargetAgent] = useState<'main' | 'sub'>('main');
   const [companionState, setCompanionState] = useState<CompanionState>('standby');
   const [audioLevel, setAudioLevel] = useState(0);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [liveConnecting, setLiveConnecting] = useState(false);
   const [liveInputTranscript, setLiveInputTranscript] = useState('');
   const [liveOutputTranscript, setLiveOutputTranscript] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -572,6 +590,8 @@ export default function App() {
   const [visualDiagram, setVisualDiagram] = useState<VisualDiagram | null>(null);
   const [loadingVisual, setLoadingVisual] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [jarvisElevenLabsSpeaking, setJarvisElevenLabsSpeaking] = useState(false);
+  const [jarvisTelemetry, setJarvisTelemetry] = useState<JarvisTtsTelemetrySnapshot | null>(null);
   const [feedbackText, setFeedbackText] = useState('');
   const [feedbackSent, setFeedbackSent] = useState(false);
 
@@ -604,6 +624,11 @@ export default function App() {
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
+  const micProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const liveConnectingRef = useRef(false);
+  const liveConnectedRef = useRef(false);
+  const liveAttemptIdRef = useRef(0);
+  const liveElevenLabsJarvisRef = useRef(false);
   const micMutedRef = useRef(false);
   const lastInteractionAtRef = useRef<number>(Date.now());
   const lastHardwareTranscriptRef = useRef<string>('');
@@ -611,6 +636,8 @@ export default function App() {
   const lastLiveBrowserToolAtRef = useRef<number>(0);
   const pcmQueueRef = useRef<PcmPlaybackQueue>(new PcmPlaybackQueue());
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsRequestIdRef = useRef(0);
+  const activePersonaIdRef = useRef<PersonaId>(activePersonaId);
   const speechPulseRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const stopWavCaptureRef = useRef<(() => void) | null>(null);
@@ -638,6 +665,7 @@ export default function App() {
     undefined
   );
   const authUserRef = useRef<User | null>(null);
+  const memoriesRef = useRef<MemoryItem[]>(memories);
 
   const effectiveAppName = resolveAppName(settings.appName);
 
@@ -651,6 +679,18 @@ export default function App() {
   useEffect(() => {
     authUserRef.current = authUser;
   }, [authUser]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+  }, [memories]);
+
+  useEffect(() => {
+    activePersonaIdRef.current = activePersonaId;
+  }, [activePersonaId]);
+
+  useEffect(() => {
+    liveConnectedRef.current = liveConnected;
+  }, [liveConnected]);
 
   useEffect(() => {
     document.title = `${effectiveAppName} — ${BRAND_CONFIG.tagline}`;
@@ -671,6 +711,28 @@ export default function App() {
     },
     []
   );
+
+  const refreshJarvisTelemetry = useCallback(async () => {
+    try {
+      const res = await fetch('/api/tts/jarvis/telemetry');
+      if (!res.ok) return;
+      const data = (await res.json()) as JarvisTtsTelemetrySnapshot;
+      if (data && data.summary) {
+        setJarvisTelemetry(data);
+      }
+    } catch {
+      // ignore telemetry poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activePersonaId !== 'jarvis') return;
+    void refreshJarvisTelemetry();
+    const timer = window.setInterval(() => {
+      void refreshJarvisTelemetry();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [activePersonaId, refreshJarvisTelemetry]);
 
   // Persist local state under centralized nova_* storage keys
   useEffect(() => {
@@ -791,6 +853,13 @@ export default function App() {
           if (remoteMemories.length > 0) {
             setMemories((prev) => dedupeById([...remoteMemories, ...prev]));
           }
+          const knownIds = getKnownRemoteMemoryIds(u.uid);
+          const localOnly = memoriesRef.current.filter(
+            (m) => m.content.trim() && !knownIds.has(sanitizeFirestoreId(m.id))
+          );
+          if (localOnly.length > 0) {
+            queueMemoryUpsertsBatch(u.uid, localOnly);
+          }
           if (remoteChats.length > 0) {
             setMessages((prev) => dedupeById([...prev, ...remoteChats]).slice(-60));
           }
@@ -908,6 +977,7 @@ export default function App() {
 
   // Stop any ongoing TTS or SpeechSynthesis
   const stopSpeaking = useCallback(() => {
+    ttsRequestIdRef.current += 1;
     if (speechPulseRef.current) {
       window.clearInterval(speechPulseRef.current);
       speechPulseRef.current = null;
@@ -921,6 +991,7 @@ export default function App() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    setJarvisElevenLabsSpeaking(false);
     setAudioLevel(0);
   }, []);
 
@@ -984,22 +1055,34 @@ export default function App() {
     [liveConnected, settings.voicePitch, settings.voiceSpeed]
   );
 
-  // Speak text using prebuilt WAV, Gemini 3.8 Flash Lite TTS, or browser SpeechSynthesis fallback
+  // Speak text: JARVIS Mode uses exclusive ElevenLabs backend (/api/tts/jarvis); GF Mode uses Gemini TTS unchanged
   const speakText = useCallback(
-    async (text: string, overrideVoice?: VoiceName, prebuiltWavBase64?: string) => {
+    async (
+      text: string,
+      overrideVoice?: VoiceName,
+      prebuiltWavBase64?: string,
+      overridePersonaId?: PersonaId
+    ) => {
       const clean = text.trim();
-      if (!clean && !prebuiltWavBase64) return;
+      const targetPersonaId: PersonaId = overridePersonaId || activePersonaIdRef.current;
+      if (!clean && (!prebuiltWavBase64 || targetPersonaId === 'jarvis')) return;
+
       unlockAudioPlayback();
       stopSpeaking();
+      const reqId = ttsRequestIdRef.current;
       setCompanionState('speaking');
 
       const onFinished = () => {
+        if (ttsRequestIdRef.current !== reqId) return;
         if (speechPulseRef.current) {
           window.clearInterval(speechPulseRef.current);
           speechPulseRef.current = null;
         }
+        setJarvisElevenLabsSpeaking(false);
         setAudioLevel(0);
-        setCompanionState(liveConnected ? 'listening' : 'standby');
+        setCompanionState(
+          liveConnectedRef.current ? (micMutedRef.current ? 'standby' : 'listening') : 'standby'
+        );
       };
 
       const startPulse = (useAnalyser: boolean) => {
@@ -1014,28 +1097,103 @@ export default function App() {
       };
 
       try {
-        let wavBase64 = prebuiltWavBase64;
-        if (!wavBase64) {
-          const res = await fetch('/api/tts', {
+        let audioBase64: string | undefined;
+        let audioMimeType = 'audio/wav';
+        let isElevenLabsAudio = false;
+
+        if (targetPersonaId === 'jarvis') {
+          const ttsStart = performance.now();
+          const res = await fetch('/api/tts/jarvis', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text: clean,
-              voiceName: overrideVoice || activePersona.voiceName,
+              mode: 'jarvis',
             }),
           });
-          const data = await res.json();
-          if (!res.ok || !data.audioBase64) {
-            throw new Error(data.error || 'TTS failed');
+          if (ttsRequestIdRef.current !== reqId) return;
+          const clientLatencyMs = Math.max(1, Math.round(performance.now() - ttsStart));
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            mimeType?: string;
+            cached?: boolean;
+            error?: string;
+            telemetry?: {
+              latencyMs: number;
+              cached: boolean;
+              event?: JarvisTtsTelemetryEvent;
+              summary?: JarvisTtsTelemetrySummary;
+            };
+          };
+
+          if (data.telemetry?.summary) {
+            const telSummary = data.telemetry.summary;
+            const telEvent = data.telemetry.event;
+            setJarvisTelemetry((prev) => ({
+              summary: telSummary,
+              events: telEvent
+                ? [telEvent, ...(prev?.events || []).filter((e) => e.id !== telEvent.id)].slice(0, 25)
+                : prev?.events || [],
+            }));
           }
-          wavBase64 = data.audioBase64;
+
+          if (!res.ok || !data.audioBase64) {
+            const backendLatency = data.telemetry?.latencyMs ?? clientLatencyMs;
+            appendLog(
+              'error',
+              'JARVIS TTS · ElevenLabs',
+              `Fallback (${backendLatency}ms): ${data.error || 'ElevenLabs TTS unavailable'}`
+            );
+            throw new Error(data.error || 'JARVIS ElevenLabs TTS unavailable');
+          }
+
+          const backendLatency = data.telemetry?.latencyMs ?? clientLatencyMs;
+          const cacheSummary = data.telemetry?.summary
+            ? ` · Cache ${data.telemetry.summary.cacheSize}/${data.telemetry.summary.cacheMax} (${data.telemetry.summary.cacheHitRatePercent}% hit)`
+            : '';
+          appendLog(
+            'info',
+            'JARVIS TTS · ElevenLabs',
+            `Latency ${backendLatency}ms · ${data.cached ? 'LRU Cache HIT' : 'ElevenLabs API'}${cacheSummary}`
+          );
+
+          audioBase64 = data.audioBase64;
+          audioMimeType = data.mimeType || 'audio/mpeg';
+          isElevenLabsAudio = true;
+        } else {
+          audioBase64 = prebuiltWavBase64;
+          if (!audioBase64) {
+            const res = await fetch('/api/tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: clean,
+                voiceName: overrideVoice || activePersona.voiceName,
+              }),
+            });
+            if (ttsRequestIdRef.current !== reqId) return;
+            const data = (await res.json()) as {
+              audioBase64?: string;
+              mimeType?: string;
+              error?: string;
+            };
+            if (!res.ok || !data.audioBase64) {
+              throw new Error(data.error || 'TTS failed');
+            }
+            audioBase64 = data.audioBase64;
+            audioMimeType = data.mimeType || 'audio/wav';
+          }
         }
 
+        if (ttsRequestIdRef.current !== reqId || !audioBase64) return;
+
+        setJarvisElevenLabsSpeaking(isElevenLabsAudio);
         startPulse(true);
-        const playedViaWebAudio = await playWavBase64(wavBase64!, onFinished, {
+        const playedViaWebAudio = await playWavBase64(audioBase64, onFinished, {
           speed: settings.voiceSpeed,
           pitch: settings.voicePitch,
         });
+        if (ttsRequestIdRef.current !== reqId) return;
         if (playedViaWebAudio) {
           return;
         }
@@ -1045,23 +1203,28 @@ export default function App() {
           speechPulseRef.current = null;
         }
         startPulse(false);
-        const audio = new Audio(`data:audio/wav;base64,${wavBase64}`);
+        const audio = new Audio(`data:${audioMimeType};base64,${audioBase64}`);
         audio.playbackRate = Math.min(1.6, Math.max(0.65, settings.voiceSpeed || 1));
         ttsAudioRef.current = audio;
         audio.onended = onFinished;
         audio.onerror = () => {
-          speakWithBrowserFallback(clean);
+          if (ttsRequestIdRef.current === reqId) {
+            setJarvisElevenLabsSpeaking(false);
+            speakWithBrowserFallback(clean);
+          }
         };
 
         await audio.play();
       } catch {
-        // Fallback immediately to native speech synthesis so AI always speaks!
+        if (ttsRequestIdRef.current !== reqId) return;
+        setJarvisElevenLabsSpeaking(false);
+        // Graceful fallback keeps text chat & conversation flowing even if TTS fails or rate-limits
         speakWithBrowserFallback(clean);
       }
     },
     [
       activePersona.voiceName,
-      liveConnected,
+      appendLog,
       settings.voicePitch,
       settings.voiceSpeed,
       speakWithBrowserFallback,
@@ -1144,7 +1307,7 @@ export default function App() {
           return prev;
         }
         if (authUserRef.current?.emailVerified) {
-          void syncMemoryToFirestore(authUserRef.current.uid, newItem).catch(() => {});
+          queueMemoryUpsert(authUserRef.current.uid, newItem);
         }
         return [newItem, ...prev];
       });
@@ -1392,6 +1555,16 @@ export default function App() {
         return;
       }
 
+      // For standard web pages/searches, let the Live Browser iframe (/api/browser/proxy) render immediately
+      // and populate AI Reader metadata quietly in the background without blocking UI loading state.
+      if (siteMode === 'web') {
+        setBrowserTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId ? { ...t, loading: false, proxySupported: true, error: undefined } : t
+          )
+        );
+      }
+
       try {
         const res = await fetch('/api/browser/web-browse', {
           method: 'POST',
@@ -1413,10 +1586,10 @@ export default function App() {
               ? {
                   ...t,
                   title: data.title || t.title,
-                  url: data.url || url,
+                  url: siteMode === 'web' ? t.url : data.url || url,
                   webSummary: data.summary,
                   webLinks: data.links || [],
-                  proxySupported: data.proxySupported,
+                  proxySupported: siteMode === 'web' ? true : data.proxySupported,
                   loading: false,
                   error: undefined,
                 }
@@ -1430,7 +1603,12 @@ export default function App() {
               ? {
                   ...t,
                   loading: false,
-                  error: err instanceof Error ? err.message : 'Could not browse page',
+                  error:
+                    siteMode === 'web'
+                      ? undefined
+                      : err instanceof Error
+                        ? err.message
+                        : 'Could not browse page',
                 }
               : t
           )
@@ -1541,6 +1719,7 @@ export default function App() {
   const switchPersonality = useCallback(
     (targetId: PersonaId): string => {
       const normalized: PersonaId = targetId === 'jarvis' ? 'jarvis' : 'gf';
+      activePersonaIdRef.current = normalized;
       setActivePersonaId(normalized);
       setSettings((s) => ({
         ...s,
@@ -1841,6 +2020,48 @@ export default function App() {
         };
       }
 
+      if (name === 'delete_memory') {
+        const q = String(args.query || '').trim().toLowerCase();
+        if (!q) {
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'save_memory',
+              label: 'Memory unchanged',
+              detail: 'No target memory specified',
+              timestamp: now,
+            },
+            toolResult: { status: 'noop' },
+          };
+        }
+        const matched = memoriesRef.current.filter((m) =>
+          m.content.toLowerCase().includes(q)
+        );
+        if (matched.length > 0) {
+          const matchedIds = new Set(matched.map((m) => m.id));
+          setMemories((prev) => prev.filter((m) => !matchedIds.has(m.id)));
+          if (authUserRef.current?.emailVerified) {
+            for (const item of matched) {
+              queueMemoryDelete(authUserRef.current.uid, item.id);
+            }
+          }
+          appendLog('action', 'Memory', `Removed ${matched.length} memory matching "${q}"`);
+        }
+        return {
+          action: {
+            id: makeUniqueId('act'),
+            type: 'save_memory',
+            label: matched.length > 0 ? 'Memory forgotten' : 'No matching memory',
+            detail:
+              matched.length > 0
+                ? `Removed ${matched.length} item(s) matching "${args.query}"`
+                : `No saved memory matched "${args.query}"`,
+            timestamp: now,
+          },
+          toolResult: { status: 'deleted', count: matched.length },
+        };
+      }
+
       if (name === 'device_control') {
         const command = String(args.command || '').trim();
         const targetPlatform = (['windows', 'android', 'mobile-pwa', 'any'].includes(
@@ -2023,7 +2244,7 @@ export default function App() {
             },
           ]);
           if (settings.voiceOutputEnabled && !liveConnected) {
-            void speakText(confirmReply, nextVoice);
+            void speakText(confirmReply, nextVoice, undefined, personaSwitch);
           }
           return;
         }
@@ -2107,6 +2328,28 @@ export default function App() {
         }
       }
 
+      // If Live Voice is active and connected, route plain text commands through the live session!
+      if (
+        liveConnected &&
+        wsRef.current?.readyState === WebSocket.OPEN &&
+        !includeAwarenessSnapshot &&
+        !uploadedImageBase64 &&
+        targetAgent !== 'sub'
+      ) {
+        const userMsg: ChatMessage = {
+          id: makeUniqueId('live-usr'),
+          role: 'user',
+          text,
+          timestamp: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, userMsg]);
+        if (authUserRef.current?.emailVerified) {
+          void saveChatToFirestore(authUserRef.current.uid, userMsg).catch(() => {});
+        }
+        wsRef.current.send(JSON.stringify({ type: 'text', text }));
+        return;
+      }
+
       // Direct assignment to background worker if user toggled targetAgent === 'sub'
       if (targetAgent === 'sub' && !includeAwarenessSnapshot) {
         const userMsg: ChatMessage = {
@@ -2187,7 +2430,7 @@ export default function App() {
           body: JSON.stringify({
             appName: effectiveAppName,
             message: userMsg.text,
-            history: messages.slice(-10).map((m) => ({
+            history: messages.slice(-14).map((m) => ({
               role: m.role === 'user' ? 'user' : 'assistant',
               text: m.text,
             })),
@@ -2291,12 +2534,17 @@ export default function App() {
 
         if (settings.voiceOutputEnabled) {
           const switched = executedActions.find((a) => a.type === 'switch_personality');
-          const overrideVoice: VoiceName | undefined = switched
+          const switchedMode: PersonaId | undefined = switched
             ? switched.label.toLowerCase().includes('jarvis')
+              ? 'jarvis'
+              : 'gf'
+            : undefined;
+          const overrideVoice: VoiceName | undefined = switchedMode
+            ? switchedMode === 'jarvis'
               ? 'Charon'
               : 'Kore'
             : undefined;
-          await speakText(data.reply, overrideVoice, data.audioBase64);
+          await speakText(data.reply, overrideVoice, data.audioBase64, switchedMode);
         } else {
           setCompanionState('standby');
         }
@@ -2360,6 +2608,7 @@ export default function App() {
 
   // Stop Live Voice Session
   const stopLiveVoice = useCallback(() => {
+    liveAttemptIdRef.current += 1;
     // Commit any unfinished live transcripts into permanent chat history before closing
     const remIn = liveInAccRef.current.trim();
     const remOut = liveOutAccRef.current.trim();
@@ -2388,16 +2637,24 @@ export default function App() {
     liveInAccRef.current = '';
     liveOutAccRef.current = '';
 
-    try {
-      wsRef.current?.send(JSON.stringify({ type: 'stop' }));
-      wsRef.current?.close();
-    } catch {
-      // ignore
-    }
+    const activeWs = wsRef.current;
     wsRef.current = null;
+    if (activeWs) {
+      try {
+        if (activeWs.readyState === WebSocket.OPEN) {
+          activeWs.send(JSON.stringify({ type: 'stop' }));
+        }
+        activeWs.close(1000, 'user_stop');
+      } catch {
+        // ignore
+      }
+    }
 
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
         recognitionRef.current.stop();
       } catch {
         // ignore
@@ -2410,13 +2667,25 @@ export default function App() {
       stopWavCaptureRef.current = null;
     }
 
+    liveConnectingRef.current = false;
+    setLiveConnecting(false);
+    if (micProcessorRef.current) {
+      try {
+        micProcessorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      micProcessorRef.current = null;
+    }
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
     if (micCtxRef.current && micCtxRef.current.state !== 'closed') {
-      void micCtxRef.current.close();
+      void micCtxRef.current.close().catch(() => {});
     }
     micCtxRef.current = null;
     pcmQueueRef.current.interrupt();
+    liveElevenLabsJarvisRef.current = false;
+    liveConnectedRef.current = false;
 
     setPttActive(false);
     setLiveConnected(false);
@@ -2699,18 +2968,74 @@ export default function App() {
       stopLiveVoice();
       return;
     }
+    if (liveConnectingRef.current && !overridePersonaId) {
+      return;
+    }
+    const attemptId = ++liveAttemptIdRef.current;
+    liveConnectingRef.current = true;
+    setLiveConnecting(true);
+
+    // Stop any passive SpeechRecognition / PTT capture cleanly before starting Live so stale onend handlers cannot reset state
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    if (stopWavCaptureRef.current) {
+      stopWavCaptureRef.current();
+      stopWavCaptureRef.current = null;
+    }
+    setPttActive(false);
+
+    if (wsRef.current) {
+      const prevWs = wsRef.current;
+      wsRef.current = null;
+      try {
+        prevWs.close(1000, 'restart_live');
+      } catch {
+        // ignore
+      }
+    }
 
     const chosenId = overridePersonaId || activePersonaId;
     const basePersona = personas.find((p) => p.id === chosenId) || activePersona;
     const customName = settings.mainAiCustomName.trim();
     const targetPersona = customName ? { ...basePersona, name: customName } : basePersona;
 
+    // Warm up BOTH 24kHz playback and 16kHz capture AudioContexts synchronously inside the click gesture
     stopSpeaking();
     unlockAudioPlayback();
+    try {
+      pcmQueueRef.current.warmUp();
+    } catch {
+      // ignore if blocked
+    }
+    if (!micCtxRef.current || micCtxRef.current.state === 'closed') {
+      try {
+        micCtxRef.current = new AudioContext({ sampleRate: 16000 });
+      } catch {
+        try {
+          micCtxRef.current = new AudioContext();
+        } catch {
+          micCtxRef.current = null;
+        }
+      }
+    }
+    if (micCtxRef.current && micCtxRef.current.state === 'suspended') {
+      void micCtxRef.current.resume().catch(() => {});
+    }
+
     setErrorBanner(null);
     setMicMuted(false);
     micMutedRef.current = false;
     lastInteractionAtRef.current = Date.now();
+    setCompanionState('thinking');
 
     // Auto-enable webcam if Auto-Camera with Live is enabled
     if (settings.autoCameraWithLive && !settings.cameraAwareness) {
@@ -2718,6 +3043,10 @@ export default function App() {
         const camStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: 480, height: 360 },
         });
+        if (liveAttemptIdRef.current !== attemptId) {
+          camStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         cameraStreamRef.current = camStream;
         setSettings((s) => ({ ...s, cameraAwareness: true }));
         setTimeout(() => {
@@ -2730,15 +3059,45 @@ export default function App() {
       }
     }
 
+    let micStream: MediaStream | null = null;
     try {
-      const micStream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      micStreamRef.current = micStream;
+      if (navigator.mediaDevices?.getUserMedia) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+        } catch {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+      }
+    } catch {
+      micStream = null;
+    }
 
+    if (liveAttemptIdRef.current !== attemptId) {
+      micStream?.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    if (micStream && micStream.getAudioTracks().length === 0) {
+      micStream = null;
+    }
+
+    if (micStream) {
+      micStreamRef.current = micStream;
+    } else {
+      setMicMuted(true);
+      micMutedRef.current = true;
+      setErrorBanner(
+        'Microphone unavailable or blocked — Live Voice is listening in text mode (allow mic in browser to speak).'
+      );
+    }
+
+    try {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live`);
       wsRef.current = ws;
+      let sessionReady = false;
 
       liveInAccRef.current = '';
       liveOutAccRef.current = '';
@@ -2771,26 +3130,38 @@ export default function App() {
       };
 
       ws.onopen = () => {
+        if (wsRef.current !== ws || liveAttemptIdRef.current !== attemptId) {
+          ws.close(1000, 'stale_attempt');
+          return;
+        }
         ws.send(
           JSON.stringify({
             type: 'start',
             appName: effectiveAppName,
+            personaId: chosenId,
             voiceName: targetPersona.voiceName,
             personaName: targetPersona.name,
             personaRole: targetPersona.role,
             systemPrompt: targetPersona.systemPrompt,
             userName: settings.userName,
             autoDelegateLargeTasks: settings.autoDelegateLargeTasks,
-            memories: memories.map((m) => ({ category: m.category, content: m.content })),
+            memories: memories.slice(0, 30).map((m) => ({ category: m.category, content: m.content })),
             memoryPaused: settings.memoryPaused,
             openApps: apps.filter((a) => a.isOpen).map((a) => a.name),
             workspaceFiles: files.map((f) => f.name),
+            recentHistory: messages.slice(-8).map((m) => ({
+              role: m.role === 'user' ? 'user' : 'assistant',
+              text: String(m.text || '').slice(0, 300),
+            })),
           })
         );
       };
 
       ws.onmessage = async (event) => {
-        const msg = JSON.parse(event.data) as {
+        if (wsRef.current !== ws || liveAttemptIdRef.current !== attemptId) {
+          return;
+        }
+        let msg: {
           type: string;
           data?: string;
           text?: string;
@@ -2798,60 +3169,116 @@ export default function App() {
           name?: string;
           args?: Record<string, unknown>;
           message?: string;
+          elevenLabsJarvisActive?: boolean;
         };
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
 
         if (msg.type === 'ready') {
+          sessionReady = true;
+          liveConnectingRef.current = false;
+          liveConnectedRef.current = true;
+          liveElevenLabsJarvisRef.current =
+            chosenId === 'jarvis' && Boolean(msg.elevenLabsJarvisActive);
+          setLiveConnecting(false);
           setLiveConnected(true);
-          setCompanionState('listening');
+          setCompanionState(micStream ? 'listening' : 'standby');
           appendLog('info', 'Voice Channel', `${targetPersona.name} live voice listening.`);
 
-          let inputCtx: AudioContext;
-          try {
-            inputCtx = new AudioContext({ sampleRate: 16000 });
-          } catch {
-            inputCtx = new AudioContext();
-          }
-          if (inputCtx.state === 'suspended') {
-            void inputCtx.resume();
-          }
-          micCtxRef.current = inputCtx;
-          const source = inputCtx.createMediaStreamSource(micStream);
-          const filteredSource = createVoiceInputFilterChain(inputCtx, source);
-          const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-          const muteGain = inputCtx.createGain();
-          muteGain.gain.value = 0;
-          filteredSource.connect(processor);
-          processor.connect(muteGain);
-          muteGain.connect(inputCtx.destination);
+          if (micStream) {
+            try {
+              let inputCtx = micCtxRef.current;
+              if (!inputCtx || inputCtx.state === 'closed') {
+                try {
+                  inputCtx = new AudioContext({ sampleRate: 16000 });
+                } catch {
+                  inputCtx = new AudioContext();
+                }
+                micCtxRef.current = inputCtx;
+              }
+              if (inputCtx.state === 'suspended') {
+                await inputCtx.resume().catch(() => {});
+              }
 
-          processor.onaudioprocess = (e) => {
-            if (ws.readyState !== WebSocket.OPEN) return;
-            const outAmp = pcmQueueRef.current.getAmplitude();
-            if (micMutedRef.current) {
-              setAudioLevel(outAmp);
-              return;
+              let source: MediaStreamAudioSourceNode;
+              try {
+                source = inputCtx.createMediaStreamSource(micStream);
+              } catch {
+                // Some browsers refuse connecting a 44.1/48kHz mic MediaStream into a 16kHz AudioContext.
+                try {
+                  await inputCtx.close();
+                } catch {
+                  // ignore
+                }
+                inputCtx = new AudioContext();
+                micCtxRef.current = inputCtx;
+                if (inputCtx.state === 'suspended') {
+                  await inputCtx.resume().catch(() => {});
+                }
+                source = inputCtx.createMediaStreamSource(micStream);
+              }
+
+              const filteredSource = createVoiceInputFilterChain(inputCtx, source);
+              const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+              micProcessorRef.current = processor;
+              const muteGain = inputCtx.createGain();
+              muteGain.gain.value = 0;
+              filteredSource.connect(processor);
+              processor.connect(muteGain);
+              muteGain.connect(inputCtx.destination);
+
+              processor.onaudioprocess = (e) => {
+                if (ws.readyState !== WebSocket.OPEN || wsRef.current !== ws) return;
+                const outAmp = pcmQueueRef.current.getAmplitude();
+                if (micMutedRef.current) {
+                  setAudioLevel(outAmp);
+                  return;
+                }
+                const rawChannel = e.inputBuffer.getChannelData(0);
+                const resampled = downsampleFloat32To16k(rawChannel, inputCtx!.sampleRate);
+                if (resampled.length === 0) return;
+                const level = computeRmsLevel(resampled);
+                setAudioLevel(Math.max(level, outAmp));
+
+                const base64Pcm = floatTo16BitPcmBase64(resampled);
+                ws.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
+              };
+            } catch {
+              setMicMuted(true);
+              micMutedRef.current = true;
+              setCompanionState('standby');
+              setErrorBanner(
+                'Mic audio stream could not attach — Live Voice stays active in text mode.'
+              );
             }
-            const rawChannel = e.inputBuffer.getChannelData(0);
-            const resampled = downsampleFloat32To16k(rawChannel, inputCtx.sampleRate);
-            const level = computeRmsLevel(resampled);
-            setAudioLevel(Math.max(level, outAmp));
-
-            const base64Pcm = floatTo16BitPcmBase64(resampled);
-            ws.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
-          };
+          }
         } else if (msg.type === 'fallback_voice_mode') {
+          liveConnectingRef.current = false;
+          setLiveConnecting(false);
           stopLiveVoice();
-          appendLog('info', 'Voice Channel', msg.message || 'Voice + TTS ready.');
+          const note = msg.message || 'Live Voice unavailable right now — switched to Voice + TTS.';
+          appendLog('info', 'Voice Channel', note);
+          setErrorBanner(note);
           startSpeechInput(true);
         } else if (msg.type === 'audio' && msg.data) {
           commitUserTranscriptIfAny();
           lastInteractionAtRef.current = Date.now();
           setCompanionState('speaking');
-          pcmQueueRef.current.enqueueBase64Pcm(msg.data, () => {
-            setCompanionState(micMutedRef.current ? 'standby' : 'listening');
-          });
+          if (!liveElevenLabsJarvisRef.current) {
+            pcmQueueRef.current.enqueueBase64Pcm(msg.data, () => {
+              if (wsRef.current === ws) {
+                setCompanionState(micMutedRef.current ? 'standby' : 'listening');
+              }
+            });
+          }
         } else if (msg.type === 'interrupted') {
           pcmQueueRef.current.interrupt();
+          if (liveElevenLabsJarvisRef.current) {
+            stopSpeaking();
+          }
           setCompanionState(micMutedRef.current ? 'standby' : 'listening');
         } else if (msg.type === 'input_transcript' && msg.text) {
           lastInteractionAtRef.current = Date.now();
@@ -2875,8 +3302,8 @@ export default function App() {
         } else if (msg.type === 'turn_complete') {
           commitUserTranscriptIfAny();
           lastInteractionAtRef.current = Date.now();
-          if (liveOutAccRef.current.trim()) {
-            const finalized = liveOutAccRef.current.trim();
+          const finalized = liveOutAccRef.current.trim();
+          if (finalized) {
             setMessages((prev) => [
               ...prev,
               {
@@ -2886,6 +3313,11 @@ export default function App() {
                 timestamp: new Date().toISOString(),
               },
             ]);
+            if (liveElevenLabsJarvisRef.current) {
+              void speakText(finalized, undefined, undefined, 'jarvis');
+            }
+          } else if (liveElevenLabsJarvisRef.current) {
+            setCompanionState(micMutedRef.current ? 'standby' : 'listening');
           }
           liveOutAccRef.current = '';
           setLiveOutputTranscript('');
@@ -2909,42 +3341,61 @@ export default function App() {
               actions: [action],
             },
           ]);
-          ws.send(
-            JSON.stringify({
-              type: 'tool_result',
-              toolResponse: { id: msg.id, name: msg.name, response: toolResult },
-            })
-          );
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'tool_result',
+                toolResponse: { id: msg.id, name: msg.name, response: toolResult },
+              })
+            );
+          }
         } else if (msg.type === 'error') {
+          liveConnectingRef.current = false;
+          setLiveConnecting(false);
           setErrorBanner(msg.message || 'Live voice session encountered an error.');
           stopLiveVoice();
         } else if (msg.type === 'closed') {
+          liveConnectingRef.current = false;
+          setLiveConnecting(false);
+          const closeInfo =
+            msg.message ||
+            (!sessionReady
+              ? 'Live voice connection closed before becoming ready — please try again.'
+              : 'Live voice session ended.');
+          if (!sessionReady || msg.message) {
+            setErrorBanner(closeInfo);
+          }
+          appendLog('info', 'Voice Channel', closeInfo);
           stopLiveVoice();
         }
       };
 
       ws.onerror = () => {
+        if (wsRef.current !== ws) return;
+        liveConnectingRef.current = false;
+        setLiveConnecting(false);
         setErrorBanner('WebSocket connection error during Live Voice.');
         stopLiveVoice();
       };
+
+      ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
+        liveConnectingRef.current = false;
+        setLiveConnecting(false);
+        if (!sessionReady) {
+          setErrorBanner(
+            `Live Voice WebSocket closed before ready (code ${ev.code || 'unknown'}). Please try again.`
+          );
+        } else if (ev.code !== 1000 && ev.code !== 1005) {
+          setErrorBanner(`Live Voice disconnected (code ${ev.code}). Click Start Live to reconnect.`);
+        }
+        stopLiveVoice();
+      };
     } catch {
+      liveConnectingRef.current = false;
+      setLiveConnecting(false);
       stopLiveVoice();
-      const greeting = `Hello ${settings.userName}, I am ${activePersona.name}. Microphone permission was blocked, so type below and I will speak my answers aloud.`;
-      setErrorBanner(
-        'Microphone permission blocked or unavailable — type below and AI will reply & speak.'
-      );
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: makeUniqueId('greet'),
-          role: 'assistant',
-          text: greeting,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-      if (settings.voiceOutputEnabled) {
-        void speakText(greeting);
-      }
+      setErrorBanner('Could not connect Live Voice — please try again or type below.');
     }
   }, [
     activePersona,
@@ -3100,8 +3551,8 @@ export default function App() {
         JSON.stringify({
           type: 'text',
           text: snap
-            ? `[Live Camera Check-In] Look at ${settings.userName} on the camera right now, warmly react in 1 brief Bangla/Banglish or English sentence matching our vibe, and ask ${settings.userName} a fresh friendly question (do not repeat old questions).`
-            : `[Live Check-In] Say 1 warm sentence and ask ${settings.userName} a fresh engaging question to keep the live conversation flowing.`,
+            ? `[Live Camera Check-In] Briefly and naturally react to what you see on the camera in 1 warm sentence matching our current language (no repetitive greetings, no unnecessary name repetition, and only ask a question if it feels genuinely natural).`
+            : `[Live Check-In] Offer 1 warm, natural check-in sentence matching our current language without repeating greetings or forcing a question.`,
         })
       );
     }, 8000);
@@ -3947,16 +4398,19 @@ export default function App() {
           {/* CENTER COLUMN: Top-Pinned Compact Animation Stage + Bottom Visual Hub / Background Worker */}
           <section className="lg:col-span-6 h-full min-h-0 order-1 lg:order-none flex flex-col gap-2.5 overflow-hidden">
             {/* Top Stage: 4 Circuit Nodes + Compact Ethereal Companion Frame (Pinned at Very Top) */}
-            <div className="flex flex-col sm:flex-row items-center gap-2 px-1 shrink-0 relative z-30">
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-0 px-1 shrink-0 relative z-30">
               <CircuitMenu
                 activePanel={activeCircuitPanel}
                 onSelectPanel={(panel) => setActiveCircuitPanel(panel)}
+                entranceKey={hudEntranceEpoch}
               />
               <EtherealCompanion
                 persona={activePersona}
                 state={companionState}
                 audioLevel={audioLevel}
+                elevenLabsActive={jarvisElevenLabsSpeaking && activePersonaId === 'jarvis'}
                 liveConnected={liveConnected}
+                liveConnecting={liveConnecting}
                 micMuted={micMuted}
                 cameraAwareness={settings.cameraAwareness}
                 voiceOutputEnabled={settings.voiceOutputEnabled}
@@ -3983,13 +4437,14 @@ export default function App() {
                   );
                 }}
                 onInterruptOrStop={() => {
-                  if (liveConnected) stopLiveVoice();
+                  if (liveConnected || liveConnectingRef.current) stopLiveVoice();
                   else {
                     stopSpeaking();
                     setCompanionState('standby');
                   }
                 }}
                 onOpenCharacterPanel={() => setActiveCircuitPanel('character')}
+                entranceKey={hudEntranceEpoch}
               />
             </div>
 
@@ -4097,6 +4552,8 @@ export default function App() {
                 setActiveCircuitPanel('memory');
                 void generateDailyBriefing(true);
               }}
+              jarvisTelemetry={jarvisTelemetry}
+              onRefreshJarvisTelemetry={() => void refreshJarvisTelemetry()}
               onSaveNote={(name, content) => {
                 setFiles((prev) => [
                   {
@@ -4233,34 +4690,47 @@ export default function App() {
                         if (m.id !== id) return m;
                         const updated = { ...m, content, updatedAt: now };
                         if (authUserRef.current?.emailVerified) {
-                          void syncMemoryToFirestore(authUserRef.current.uid, updated).catch(() => {});
+                          queueMemoryUpsert(authUserRef.current.uid, updated);
                         }
                         return updated;
                       })
                     );
                   }}
-                  onTogglePin={(id) =>
+                  onTogglePin={(id) => {
+                    const now = new Date().toISOString();
                     setMemories((prev) =>
                       prev.map((m) => {
                         if (m.id !== id) return m;
-                        const updated = { ...m, pinned: !m.pinned };
+                        const updated = { ...m, pinned: !m.pinned, updatedAt: now };
                         if (authUserRef.current?.emailVerified) {
-                          void syncMemoryToFirestore(authUserRef.current.uid, updated).catch(() => {});
+                          queueMemoryUpsert(authUserRef.current.uid, updated);
                         }
                         return updated;
                       })
-                    )
-                  }
+                    );
+                  }}
                   onDeleteMemory={(id) => {
                     setMemories((prev) => prev.filter((m) => m.id !== id));
                     if (authUserRef.current?.emailVerified) {
-                      void deleteMemoryFromFirestore(authUserRef.current.uid, id).catch(() => {});
+                      queueMemoryDelete(authUserRef.current.uid, id);
                     }
                   }}
-                  onClearMemories={() => setMemories([])}
-                  onImportMemories={(items) =>
-                    setMemories((prev) => dedupeById([...items, ...prev]))
-                  }
+                  onClearMemories={() => {
+                    if (authUserRef.current?.emailVerified) {
+                      const uid = authUserRef.current.uid;
+                      for (const item of memoriesRef.current) {
+                        queueMemoryDelete(uid, item.id);
+                      }
+                      void flushMemorySyncBatch(uid).catch(() => {});
+                    }
+                    setMemories([]);
+                  }}
+                  onImportMemories={(items) => {
+                    setMemories((prev) => dedupeById([...items, ...prev]));
+                    if (authUserRef.current?.emailVerified && items.length > 0) {
+                      queueMemoryUpsertsBatch(authUserRef.current.uid, items);
+                    }
+                  }}
                   onRefreshPicks={() => void refreshDailyPicks()}
                   onGenerateBriefing={() => void generateDailyBriefing(false)}
                   onSpeakBriefing={(txt) => void speakText(txt)}
@@ -4570,6 +5040,13 @@ export default function App() {
             });
           }}
           onNavigate={(urlOrSite, q) => openBrowserUrl(urlOrSite, q)}
+          onUpdateTabTitle={(tabId, title) => {
+            const cleanTitle = title.trim();
+            if (!cleanTitle) return;
+            setBrowserTabs((prev) =>
+              prev.map((t) => (t.id === tabId ? { ...t, title: cleanTitle.slice(0, 80) } : t))
+            );
+          }}
           onSearchYouTube={(q) => playYouTubeInNovaBrowser(q)}
           onSelectYouTubeVideo={(videoId, title) => {
             setBrowserTabs((prev) =>

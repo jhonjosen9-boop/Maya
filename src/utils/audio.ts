@@ -123,7 +123,11 @@ export class PcmPlaybackQueue {
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext({ sampleRate: 24000 });
+      try {
+        this.ctx = new AudioContext({ sampleRate: 24000 });
+      } catch {
+        this.ctx = new AudioContext();
+      }
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 64;
       this.analyser.connect(this.ctx.destination);
@@ -134,6 +138,13 @@ export class PcmPlaybackQueue {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  warmUp() {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
   }
 
   enqueueBase64Pcm(base64: string, onEndedAll?: () => void) {
@@ -244,6 +255,25 @@ export function getSharedTtsAmplitude(): number {
     sum += sharedTtsFreqData[i];
   }
   return Math.min(1, sum / (sharedTtsFreqData.length * 125));
+}
+
+export function sampleSharedTtsSpectrum(outBands: Float32Array): number {
+  if (!sharedTtsAnalyser || !sharedTtsFreqData || !activeTtsSource || outBands.length === 0) {
+    outBands.fill(0);
+    return 0;
+  }
+  sharedTtsAnalyser.getByteFrequencyData(sharedTtsFreqData);
+  const binCount = sharedTtsFreqData.length;
+  const bandCount = outBands.length;
+  let total = 0;
+  for (let i = 0; i < bandCount; i++) {
+    // Focus primarily on vocal frequency bins (first ~75% of FFT spectrum)
+    const binIdx = Math.min(binCount - 1, Math.floor((i / bandCount) * (binCount * 0.78)));
+    const val = Math.min(1, sharedTtsFreqData[binIdx] / 210);
+    outBands[i] = val;
+    total += val;
+  }
+  return Math.min(1, total / bandCount);
 }
 
 export function createVoiceInputFilterChain(ctx: AudioContext, source: AudioNode): AudioNode {

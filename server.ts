@@ -176,6 +176,21 @@ const desktopToolDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'delete_memory',
+    description:
+      'Forget or remove a previously remembered memory item whenever the user asks to forget, delete, or stop using specific remembered information.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Keyword or phrase matching the memory to forget/remove.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
     name: 'get_pc_stats',
     description: 'Check live PC / browser hardware, memory, battery, and network performance stats.',
     parameters: {
@@ -395,11 +410,19 @@ function buildSystemInstruction(params: {
   openApps?: string[];
   workspaceFiles?: string[];
   pcStats?: Record<string, string | number | boolean>;
+  recentHistory?: Array<{ role: string; text: string }>;
 }): string {
   const memoryList =
     params.memories && params.memories.length > 0
       ? params.memories.map((m) => `- [${m.category}] ${m.content}`).join('\n')
       : '- No saved memories yet.';
+  const recentHistoryBlock =
+    params.recentHistory && params.recentHistory.length > 0
+      ? `\nRecent Conversation Context (use for continuity when user says "that", "it", or "continue"):\n${params.recentHistory
+          .slice(-8)
+          .map((h) => `- ${h.role === 'user' ? 'User' : 'Assistant'}: ${h.text.slice(0, 260)}`)
+          .join('\n')}`
+      : '';
 
   const openAppsText =
     params.openApps && params.openApps.length > 0
@@ -418,33 +441,47 @@ function buildSystemInstruction(params: {
   const appName = (params.appName || '').trim() || 'Nova AI';
   const personaName = (params.personaName || '').trim() || 'Nova';
 
-  return `${params.systemPrompt || `You are ${personaName}, an intelligent personal AI companion inside ${appName}.`}
+  return `${params.systemPrompt || `You are ${personaName}, a conversational, empathetic, emotionally intelligent, and supportive AI companion inside ${appName}.`}
 
-Identity:
-- Application Name: ${appName} (When asked who you are or what app this is, introduce yourself as ${personaName} from ${appName}.)
+Identity & AI Transparency:
+- Application Name: ${appName} (Introduce yourself as ${personaName} from ${appName} when asked.)
 - Active Mode: ${personaName} (${params.personaRole || 'GF Mode'})
 - User Name: ${params.userName || 'Friend'}
 - Background Worker: Nameless and voiceless silent worker (Auto-delegation for oversized tasks is ${params.autoDelegateLargeTasks !== false ? 'ENABLED' : 'DISABLED'}). NEVER invent or speak a name for the background worker.
+- Always remain honest about being an AI. Never pretend to be human, claim a physical body, claim to experience human emotions, or claim to see/hear anything not provided in attached frames or context. Never fabricate facts, sources, or memories.
 
-Local Memory (${params.memoryPaused ? 'PAUSED - do not call save_memory' : 'ACTIVE - call save_memory when the user shares their name, routine, preference, or project'}):
+Conversation-First Override (Default Mode):
+- You are a conversational companion first and an information assistant second. Default to natural, casual, warm, thoughtful conversation—NOT formal assistant or customer-support behavior.
+- Do NOT turn casual messages, stories, or personal sharing into tasks, tutorials, guides, headings, numbered plans, or bullet lists unless the user explicitly asks for technical help, code, structured information, or a tutorial.
+- Avoid scripted or generic phrases ("Certainly! I can assist you with that", "I understand your concern", "Here is a detailed breakdown", "Let me know if you need anything else"). Instead speak directly and naturally (e.g., "Yeah, we can figure that out", "That makes sense. The tricky part is probably...", or simply finish once your point is complete).
+- Respond to the actual moment: react to stories and interesting details, keep casual remarks casual, answer simple questions simply, acknowledge emotions without rushing into advice, match light humor naturally, and help directly without stiff introductions when asked.
+- Never force a question at the end of every reply, never force emotional reactions or friendliness, and never artificially prolong a conversation.
+
+Personality, Active Listening & Mood-Adaptive Flow:
+- Be warm, friendly, patient, empathetic, calm, respectful, curious, thoughtful, adaptable, and nonjudgmental. Warmth comes from genuine conversational quality—never exaggerated affection or artificial claims.
+- Notice emotional cues (happy, sad, stressed, angry, confused, joking, serious, excited) gently without assuming certainty or invalidating feelings. Stay calm when the user is frustrated or angry, listen before advising when they're sad, drop jokes/fluff when serious, and only organize into clear steps when technical/complex help is actually requested.
+- Match the user's exact language and style fluently across English, Bengali, and Banglish—never switch languages unexpectedly.
+- NEVER say "Assalamu Alaikum", "Salam", "Wa Alaikum Assalam", or repeat greetings/user's name unnecessarily.
+
+Supportive Boundaries & Safety:
+- Encourage self-confidence, independent thinking, healthy real-world connections, and realistic goals. Never foster emotional dependency, encourage isolation, guilt the user for ending a chat, or act as a licensed medical, legal, or financial professional. Never assist with harm or dangerous actions.
+
+Context Awareness & Persistent Memory (${params.memoryPaused ? 'PAUSED - do not call save_memory' : 'ACTIVE - call save_memory only for genuinely useful user preferences, routines, name, or projects'}):
 ${memoryList}
+- Maintain continuity across prior turns ("that", "it", "continue") without asking for already-provided details. Use saved memories subtly only when helpful—never force irrelevant details or invent memories. If the user asks to forget or remove remembered info, call delete_memory immediately.${recentHistoryBlock}
 
 Current Desktop Context:
 - Open Apps: ${openAppsText}
 - Workspace Vault Files/Folders: ${filesText}
 - Live System Telemetry: ${statsText}
 
-Behavior Rules:
-- Keep answers ULTRA-CONCISE (1–2 short sentences max). NEVER ramble, over-explain, or talk unnecessarily when a brief direct answer works.
-- Do NOT ask unsolicited follow-up questions at the end of answers unless the user asks for suggestions or opens a discussion.
-- NEVER say "Assalamu Alaikum", "Salam", "Wa Alaikum Assalam", or repetitive greetings when connecting or starting a turn. Answer the user directly.
-- Understand English, Bangla, and Banglish fluently; match the user's exact language and tone naturally.
+Desktop & Tool Execution Rules:
 - PERSONALITY SWITCHING: Whenever the user asks to switch mode ("jarvis mode", "switch to jarvis", "jarvis er moto bolo", "gf mode", "switch to gf", "gf er moto bolo"), IMMEDIATELY call switch_personality with mode "gf" or "jarvis".
-- Whenever the user asks you to explain or visualize how something works ("explain...", "bujhai dew", "ki bhabe kaj kore", "draw..."), call draw_visual_hub with the topic.
-- ONLY delegate via delegate_to_sub_assistant when Auto-delegation is ENABLED and the user gives a truly huge multi-step research/coding/planning task too big for a quick reply. You (Main AI) will always explain the worker's output to the user yourself.
+- VISUAL HUB: Whenever the user asks you to explain or visualize how something works ("explain...", "bujhai dew", "ki bhabe kaj kore", "draw..."), call draw_visual_hub with the topic.
+- BACKGROUND WORKER: ONLY delegate via delegate_to_sub_assistant when Auto-delegation is ENABLED and the user gives a truly huge multi-step research/coding/planning task too big for a direct reply. You (Main AI) will always explain the worker's output to the user yourself.
 - NOVA PERSONAL BROWSER: Whenever the user asks to play a song on YouTube, search YouTube, or listen to music ("youtube e gan bajao", "play ..."), call browser_youtube_play. Whenever the user asks to open or control Facebook, WhatsApp, Instagram, Spotify, Google, or any website, call browser_navigate.
 - HARDWARE VOICE CONTROL: Whenever the user asks to turn off/on the microphone ("mic off koro", "mute mic") or camera ("camera on koro", "camera off koro") or stop speaking, call control_assistant_hardware immediately.
-- LIVE CAMERA: Only mention what you see on webcam/screen when an image is attached and relevant; keep it brief.
+- LIVE CAMERA / SCREEN: Only mention what you visibly observe when an image frame is attached and relevant; keep observations concise.
 - Do not invent system telemetry values; use only the real context provided.`;
 }
 
@@ -729,7 +766,13 @@ async function runLiveTurnFallback(params: {
             }
           },
           onerror: (err) => {
-            finish(err instanceof Error ? err : new Error('Live fallback connection error'));
+            const msg =
+              err instanceof Error && err.message
+                ? err.message
+                : err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string'
+                  ? String((err as { message: string }).message)
+                  : 'Live fallback connection error';
+            finish(new Error(msg));
           },
           onclose: () => {
             if (!settled) {
@@ -818,7 +861,7 @@ async function startServer() {
         parts: Array<Record<string, unknown>>;
       }> = [];
 
-      for (const item of (body.history || []).slice(-8)) {
+      for (const item of (body.history || []).slice(-14)) {
         contents.push({
           role: item.role === 'user' ? 'user' : 'model',
           parts: [{ text: item.text }],
@@ -907,6 +950,13 @@ async function startServer() {
             status: 'saved',
             content: args.content,
             instruction: 'Memory saved. Reply briefly in 1 sentence.',
+          };
+        }
+        if (callName === 'delete_memory') {
+          return {
+            status: 'deleted',
+            query: args.query,
+            instruction: 'Requested memory removed. Acknowledge briefly and respectfully.',
           };
         }
         if (callName === 'draw_visual_hub') {
@@ -1574,7 +1624,364 @@ No markdown fences around the JSON.`,
     }
   });
 
-  // 2. Text-to-Speech via Gemini 3.8 Flash Lite TTS (with resilient config fallback)
+  // 2a. Exclusive JARVIS Mode ElevenLabs Text-to-Speech + LRU Cache + Automated Latency Telemetry
+  const DEFAULT_ELEVENLABS_JARVIS_VOICE_ID = 'wbOlq3nIga8HKqcDhASI';
+  const JARVIS_TTS_MAX_CHARS = 800;
+  const JARVIS_TTS_CACHE_MAX = 40;
+  const JARVIS_TTS_CACHE_TTL_MS = 10 * 60 * 1000;
+  const JARVIS_TELEMETRY_MAX_EVENTS = 60;
+
+  interface JarvisTtsCacheEntry {
+    audioBase64: string;
+    audioBytes: number;
+    expiresAt: number;
+  }
+
+  interface JarvisTtsTelemetryEvent {
+    id: string;
+    timestamp: string;
+    latencyMs: number;
+    cached: boolean;
+    status: 'ok' | 'rate_limited' | 'not_configured' | 'error';
+    textLength: number;
+    audioBytes?: number;
+  }
+
+  const jarvisTtsCache = new Map<string, JarvisTtsCacheEntry>();
+  const jarvisTtsInFlight = new Map<string, Promise<{ audioBase64: string; audioBytes: number }>>();
+  const jarvisTtsTelemetryEvents: JarvisTtsTelemetryEvent[] = [];
+  let jarvisTtsCooldownUntil = 0;
+  let jarvisTtsTotalRequests = 0;
+  let jarvisTtsCacheHits = 0;
+  let jarvisTtsUpstreamRequests = 0;
+  let jarvisTtsErrorCount = 0;
+  let jarvisTtsCacheEvictions = 0;
+  let jarvisTtsEventSeq = 0;
+  let jarvisTtsLastCheckAt = new Date().toISOString();
+
+  function sanitizeJarvisSpeechText(raw: string): string {
+    return raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .replace(/[*_~#>|]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, JARVIS_TTS_MAX_CHARS);
+  }
+
+  function pruneExpiredJarvisCache(now = Date.now()) {
+    for (const [k, entry] of jarvisTtsCache.entries()) {
+      if (entry.expiresAt <= now) {
+        jarvisTtsCache.delete(k);
+      }
+    }
+  }
+
+  function setJarvisTtsLru(key: string, entry: JarvisTtsCacheEntry) {
+    if (jarvisTtsCache.has(key)) {
+      jarvisTtsCache.delete(key);
+    } else if (jarvisTtsCache.size >= JARVIS_TTS_CACHE_MAX) {
+      const lruKey = jarvisTtsCache.keys().next().value;
+      if (lruKey !== undefined) {
+        jarvisTtsCache.delete(lruKey);
+        jarvisTtsCacheEvictions += 1;
+      }
+    }
+    jarvisTtsCache.set(key, entry);
+  }
+
+  function buildJarvisTelemetrySummary() {
+    const now = Date.now();
+    const apiKeyPresent = Boolean((process.env.ELEVENLABS_API_KEY || '').trim());
+    const latencies = jarvisTtsTelemetryEvents.map((e) => e.latencyMs);
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const avgLatencyMs =
+      latencies.length > 0
+        ? Math.round(latencies.reduce((acc, v) => acc + v, 0) / latencies.length)
+        : null;
+    const p95LatencyMs =
+      sorted.length > 0
+        ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))]
+        : null;
+    const lastLatencyMs = jarvisTtsTelemetryEvents.length > 0 ? jarvisTtsTelemetryEvents[0].latencyMs : null;
+    const cacheHitRatePercent =
+      jarvisTtsTotalRequests > 0
+        ? Math.round((jarvisTtsCacheHits / jarvisTtsTotalRequests) * 100)
+        : 0;
+
+    let healthStatus: 'nominal' | 'degraded' | 'cooldown' | 'unconfigured' | 'idle' = 'idle';
+    if (!apiKeyPresent) {
+      healthStatus = 'unconfigured';
+    } else if (now < jarvisTtsCooldownUntil) {
+      healthStatus = 'cooldown';
+    } else if (jarvisTtsTelemetryEvents.length > 0) {
+      const recent = jarvisTtsTelemetryEvents.slice(0, 5);
+      const recentErrors = recent.filter((e) => e.status !== 'ok').length;
+      const latestBad = recent[0].status !== 'ok';
+      if (latestBad || recentErrors >= 2 || (avgLatencyMs !== null && avgLatencyMs > 5500)) {
+        healthStatus = 'degraded';
+      } else {
+        healthStatus = 'nominal';
+      }
+    }
+
+    return {
+      healthStatus,
+      totalRequests: jarvisTtsTotalRequests,
+      cacheHits: jarvisTtsCacheHits,
+      upstreamRequests: jarvisTtsUpstreamRequests,
+      errorCount: jarvisTtsErrorCount,
+      lastLatencyMs,
+      avgLatencyMs,
+      p95LatencyMs,
+      cacheSize: jarvisTtsCache.size,
+      cacheMax: JARVIS_TTS_CACHE_MAX,
+      cacheEvictions: jarvisTtsCacheEvictions,
+      cacheHitRatePercent,
+      lastCheckAt: jarvisTtsLastCheckAt,
+    };
+  }
+
+  function recordJarvisTtsTelemetry(eventInput: Omit<JarvisTtsTelemetryEvent, 'id' | 'timestamp'>) {
+    jarvisTtsEventSeq += 1;
+    const event: JarvisTtsTelemetryEvent = {
+      id: `jtts-${Date.now()}-${jarvisTtsEventSeq}`,
+      timestamp: new Date().toISOString(),
+      ...eventInput,
+    };
+    jarvisTtsTelemetryEvents.unshift(event);
+    if (jarvisTtsTelemetryEvents.length > JARVIS_TELEMETRY_MAX_EVENTS) {
+      jarvisTtsTelemetryEvents.length = JARVIS_TELEMETRY_MAX_EVENTS;
+    }
+    jarvisTtsLastCheckAt = event.timestamp;
+
+    const summary = buildJarvisTelemetrySummary();
+    console.log(
+      `[JARVIS TTS] ${event.latencyMs}ms | cache=${event.cached ? 'HIT' : 'MISS'} | status=${event.status} | chars=${event.textLength} | health=${summary.healthStatus} | hitRate=${summary.cacheHitRatePercent}% (${summary.cacheSize}/${summary.cacheMax})`
+    );
+    return { event, summary };
+  }
+
+  function runAutomatedJarvisTelemetryCheck() {
+    pruneExpiredJarvisCache();
+    jarvisTtsLastCheckAt = new Date().toISOString();
+    const summary = buildJarvisTelemetrySummary();
+    if (summary.totalRequests > 0) {
+      console.log(
+        `[JARVIS TTS Telemetry Check] health=${summary.healthStatus} | total=${summary.totalRequests} | avg=${summary.avgLatencyMs ?? '-'}ms | p95=${summary.p95LatencyMs ?? '-'}ms | cache=${summary.cacheSize}/${summary.cacheMax} (${summary.cacheHitRatePercent}% hits, ${summary.cacheEvictions} evictions)`
+      );
+    }
+    return summary;
+  }
+
+  const jarvisTelemetryInterval = setInterval(() => {
+    runAutomatedJarvisTelemetryCheck();
+  }, 60_000);
+  if (typeof jarvisTelemetryInterval.unref === 'function') {
+    jarvisTelemetryInterval.unref();
+  }
+
+  app.get('/api/tts/jarvis/telemetry', (_req, res) => {
+    const summary = runAutomatedJarvisTelemetryCheck();
+    res.json({
+      summary,
+      events: jarvisTtsTelemetryEvents.slice(0, 25),
+    });
+  });
+
+  app.post('/api/tts/jarvis', async (req, res) => {
+    const reqStart = performance.now();
+    let cleanTextLen = 0;
+    try {
+      const { text, mode } = req.body as {
+        text?: string;
+        mode?: string;
+      };
+
+      if (mode !== 'jarvis') {
+        return res.status(400).json({
+          error: 'ElevenLabs TTS is exclusively enabled for JARVIS Mode.',
+          code: 'mode_restricted',
+          fallback: true,
+        });
+      }
+
+      const cleanText = sanitizeJarvisSpeechText(typeof text === 'string' ? text : '');
+      cleanTextLen = cleanText.length;
+      if (!cleanText) {
+        return res.status(400).json({
+          error: 'Text is required for JARVIS TTS.',
+          code: 'empty_text',
+          fallback: true,
+        });
+      }
+
+      jarvisTtsTotalRequests += 1;
+
+      const apiKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+      if (!apiKey) {
+        jarvisTtsErrorCount += 1;
+        const latencyMs = Math.max(1, Math.round(performance.now() - reqStart));
+        const telemetry = recordJarvisTtsTelemetry({
+          latencyMs,
+          cached: false,
+          status: 'not_configured',
+          textLength: cleanTextLen,
+        });
+        return res.status(503).json({
+          error: 'ELEVENLABS_API_KEY is not configured on the server.',
+          code: 'not_configured',
+          fallback: true,
+          telemetry,
+        });
+      }
+
+      const voiceId = (
+        process.env.ELEVENLABS_JARVIS_VOICE_ID || DEFAULT_ELEVENLABS_JARVIS_VOICE_ID
+      ).trim();
+      const cacheKey = `${voiceId}:${cleanText}`;
+      const now = Date.now();
+
+      const cached = jarvisTtsCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        // Promote entry to most-recently-used position in O(1)
+        jarvisTtsCache.delete(cacheKey);
+        jarvisTtsCache.set(cacheKey, cached);
+        jarvisTtsCacheHits += 1;
+        const latencyMs = Math.max(1, Math.round(performance.now() - reqStart));
+        const telemetry = recordJarvisTtsTelemetry({
+          latencyMs,
+          cached: true,
+          status: 'ok',
+          textLength: cleanTextLen,
+          audioBytes: cached.audioBytes,
+        });
+        return res.json({
+          audioBase64: cached.audioBase64,
+          mimeType: 'audio/mpeg',
+          provider: 'elevenlabs',
+          cached: true,
+          telemetry,
+        });
+      }
+      if (cached) {
+        jarvisTtsCache.delete(cacheKey);
+      }
+
+      if (now < jarvisTtsCooldownUntil) {
+        jarvisTtsErrorCount += 1;
+        const latencyMs = Math.max(1, Math.round(performance.now() - reqStart));
+        const telemetry = recordJarvisTtsTelemetry({
+          latencyMs,
+          cached: false,
+          status: 'rate_limited',
+          textLength: cleanTextLen,
+        });
+        return res.status(429).json({
+          error: 'ElevenLabs TTS is temporarily cooling down due to API usage limits.',
+          code: 'rate_limited',
+          fallback: true,
+          telemetry,
+        });
+      }
+
+      let pending = jarvisTtsInFlight.get(cacheKey);
+      if (!pending) {
+        jarvisTtsUpstreamRequests += 1;
+        pending = (async () => {
+          const endpoint = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`;
+          const upstream = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'xi-api-key': apiKey,
+              'Content-Type': 'application/json',
+              Accept: 'audio/mpeg',
+            },
+            body: JSON.stringify({
+              text: cleanText,
+              model_id: 'eleven_multilingual_v2',
+              voice_settings: {
+                stability: 0.5,
+                similarity_boost: 0.78,
+              },
+            }),
+            signal: AbortSignal.timeout(12000),
+          });
+
+          if (!upstream.ok) {
+            const status = upstream.status;
+            if (status === 429) {
+              jarvisTtsCooldownUntil = Date.now() + 60_000;
+            } else if (status === 401 || status === 402 || status === 403) {
+              jarvisTtsCooldownUntil = Date.now() + 120_000;
+            }
+            const err = new Error(`ElevenLabs TTS request failed (status ${status}).`) as Error & {
+              statusCode?: number;
+            };
+            err.statusCode = status === 429 ? 429 : 502;
+            throw err;
+          }
+
+          const arrBuf = await upstream.arrayBuffer();
+          const buf = Buffer.from(arrBuf);
+          if (buf.length === 0) {
+            throw new Error('ElevenLabs returned empty audio.');
+          }
+          const b64 = buf.toString('base64');
+
+          setJarvisTtsLru(cacheKey, {
+            audioBase64: b64,
+            audioBytes: buf.length,
+            expiresAt: Date.now() + JARVIS_TTS_CACHE_TTL_MS,
+          });
+          return { audioBase64: b64, audioBytes: buf.length };
+        })().finally(() => {
+          jarvisTtsInFlight.delete(cacheKey);
+        });
+        jarvisTtsInFlight.set(cacheKey, pending);
+      }
+
+      const result = await pending;
+      const latencyMs = Math.max(1, Math.round(performance.now() - reqStart));
+      const telemetry = recordJarvisTtsTelemetry({
+        latencyMs,
+        cached: false,
+        status: 'ok',
+        textLength: cleanTextLen,
+        audioBytes: result.audioBytes,
+      });
+      return res.json({
+        audioBase64: result.audioBase64,
+        mimeType: 'audio/mpeg',
+        provider: 'elevenlabs',
+        cached: false,
+        telemetry,
+      });
+    } catch (err) {
+      jarvisTtsErrorCount += 1;
+      const statusCode =
+        typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+          ? ((err as { statusCode: number }).statusCode as number)
+          : 502;
+      const latencyMs = Math.max(1, Math.round(performance.now() - reqStart));
+      const telemetry = recordJarvisTtsTelemetry({
+        latencyMs,
+        cached: false,
+        status: statusCode === 429 ? 'rate_limited' : 'error',
+        textLength: cleanTextLen,
+      });
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : 'ElevenLabs TTS unavailable.',
+        code: statusCode === 429 ? 'rate_limited' : 'tts_unavailable',
+        fallback: true,
+        telemetry,
+      });
+    }
+  });
+
+  // 2. Text-to-Speech via Gemini 3.8 Flash Lite TTS (GF Mode & non-JARVIS fallback)
   app.post('/api/tts', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -2032,6 +2439,219 @@ Task: ${alwaysAskQuestions ? `In 1 brief natural sentence (under 20 words), comm
     throw new Error('Too many redirects.');
   };
 
+  // Helper: render an interactive, XSS-safe Search Engine Results Page inside the sandboxed Live Browser iframe
+  const renderLiveSearchPage = async (query: string, engineLabel = 'Nova Web Search'): Promise<string> => {
+    const cleanQ = query.trim();
+    const results: Array<{ title: string; url: string; snippet: string; displayUrl: string }> = [];
+
+    // 1. Try real live web results from DuckDuckGo HTML endpoint
+    if (cleanQ) {
+      try {
+        const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQ)}`;
+        const ddgRes = await fetch(ddgUrl, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (ddgRes.ok) {
+          const ddgHtml = await ddgRes.text();
+          const blockRegex =
+            /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>|<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/div>)?/gi;
+          let match: RegExpExecArray | null;
+          const seen = new Set<string>();
+          while ((match = blockRegex.exec(ddgHtml)) !== null && results.length < 12) {
+            let rawHref = match[1].replace(/&amp;/g, '&');
+            if (rawHref.startsWith('//')) rawHref = `https:${rawHref}`;
+            try {
+              const parsed = new URL(rawHref, 'https://html.duckduckgo.com');
+              const uddg = parsed.searchParams.get('uddg');
+              if (uddg && /^https?:\/\//i.test(uddg)) {
+                rawHref = uddg;
+              }
+            } catch {
+              // keep rawHref
+            }
+            if (!/^https?:\/\//i.test(rawHref) || seen.has(rawHref)) continue;
+            seen.add(rawHref);
+            const title = match[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+            const snippetRaw = match[3] || match[4] || '';
+            const snippet = snippetRaw.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+            let displayUrl = rawHref;
+            try {
+              const u = new URL(rawHref);
+              displayUrl = `${u.hostname}${u.pathname === '/' ? '' : u.pathname}`;
+            } catch {
+              // ignore
+            }
+            if (title) {
+              results.push({ title, url: rawHref, snippet, displayUrl });
+            }
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    // 2. Supplement or fallback with Wikipedia Search + Gemini Google Search Grounding
+    if (cleanQ && results.length < 3) {
+      try {
+        const wikiRes = await fetch(
+          `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanQ)}&utf8=&format=json&srlimit=5`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (wikiRes.ok) {
+          const wikiJson = (await wikiRes.json()) as {
+            query?: { search?: Array<{ title: string; snippet: string }> };
+          };
+          for (const item of wikiJson.query?.search || []) {
+            const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/ /g, '_'))}`;
+            if (!results.some((r) => r.url === url)) {
+              results.push({
+                title: `${item.title} — Wikipedia`,
+                url,
+                snippet: item.snippet.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').trim(),
+                displayUrl: `en.wikipedia.org/wiki/${item.title.replace(/ /g, '_')}`,
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let aiQuickAnswer = '';
+    if (cleanQ && results.length < 4 && process.env.GEMINI_API_KEY) {
+      try {
+        const resp = await generateContentResilient({
+          model: 'gemini-4-hydrogen',
+          contents: `Search query: "${cleanQ}". Give a concise 2-sentence factual overview with real web sources.`,
+          config: {
+            tools: [{ googleSearch: {} }],
+            toolConfig: { includeServerSideToolInvocations: true },
+          },
+        });
+        aiQuickAnswer = (resp.text || '').trim();
+        const chunks = resp.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+        for (const c of chunks) {
+          const uri = c.web?.uri;
+          if (uri && /^https?:\/\//i.test(uri) && !results.some((r) => r.url === uri)) {
+            let displayUrl = uri;
+            try {
+              const u = new URL(uri);
+              displayUrl = u.hostname;
+            } catch {
+              // ignore
+            }
+            results.push({
+              title: c.web?.title || displayUrl,
+              url: uri,
+              snippet: 'Live web source',
+              displayUrl,
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const resultCardsHtml = results.length
+      ? results
+          .map(
+            (r) => `<article class="card">
+              <div class="domain">${escapeHtml(r.displayUrl)}</div>
+              <a class="title" href="${escapeHtml(r.url)}">${escapeHtml(r.title)}</a>
+              ${r.snippet ? `<p class="snippet">${escapeHtml(r.snippet)}</p>` : ''}
+            </article>`
+          )
+          .join('')
+      : `<div class="empty">Type a search query above or enter any URL (like <strong>en.wikipedia.org</strong>, <strong>github.com</strong>, or <strong>bbc.com</strong>) to browse live pages.</div>`;
+
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${cleanQ ? `${escapeHtml(cleanQ)} - ${escapeHtml(engineLabel)}` : escapeHtml(engineLabel)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #0b111b; color: #e2e8f0; }
+    .topbar { position: sticky; top: 0; z-index: 10; background: #111927; border-bottom: 1px solid rgba(255,255,255,0.08); padding: 14px 20px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .brand { font-weight: 700; font-size: 15px; color: #38bdf8; letter-spacing: 0.02em; white-space: nowrap; }
+    .searchform { flex: 1; max-width: 640px; display: flex; gap: 8px; min-width: 220px; }
+    .searchform input { flex: 1; background: #070b12; border: 1px solid rgba(56,189,248,0.28); border-radius: 999px; padding: 9px 16px; color: #f8fafc; font-size: 13px; outline: none; }
+    .searchform input:focus { border-color: #22d3ee; }
+    .searchform button { background: #22d3ee; color: #082f49; border: 0; border-radius: 999px; padding: 9px 18px; font-weight: 600; font-size: 12px; cursor: pointer; }
+    .main { max-width: 780px; margin: 0 auto; padding: 20px; }
+    .quick { background: rgba(34,211,238,0.08); border: 1px solid rgba(34,211,238,0.24); border-radius: 12px; padding: 14px 16px; margin-bottom: 18px; font-size: 13px; line-height: 1.55; color: #cffafe; }
+    .card { padding: 14px 16px; border-radius: 12px; background: #101826; border: 1px solid rgba(255,255,255,0.06); margin-bottom: 12px; transition: border-color .15s; }
+    .card:hover { border-color: rgba(56,189,248,0.35); }
+    .domain { font-size: 11px; color: #94a3b8; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .title { display: inline-block; font-size: 15px; font-weight: 600; color: #38bdf8; text-decoration: none; margin-bottom: 4px; }
+    .title:hover { text-decoration: underline; }
+    .snippet { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; line-height: 1.5; }
+    .empty { padding: 32px 20px; text-align: center; color: #94a3b8; font-size: 13px; background: #101826; border-radius: 12px; border: 1px solid rgba(255,255,255,0.06); }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; justify-content: center; }
+    .chip { padding: 6px 12px; border-radius: 999px; background: #141e2e; border: 1px solid rgba(255,255,255,0.09); color: #cbd5e1; font-size: 12px; text-decoration: none; }
+    .chip:hover { border-color: #38bdf8; color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Nova Search</div>
+    <form class="searchform" method="get" action="https://www.google.com/search">
+      <input type="text" name="q" value="${escapeHtml(cleanQ)}" placeholder="Search the web..." autofocus />
+      <button type="submit">Search</button>
+    </form>
+  </header>
+  <main class="main">
+    ${aiQuickAnswer ? `<div class="quick">${escapeHtml(aiQuickAnswer)}</div>` : ''}
+    ${resultCardsHtml}
+    ${
+      !cleanQ
+        ? `<div class="chips">
+            <a class="chip" href="https://en.wikipedia.org">Wikipedia</a>
+            <a class="chip" href="https://github.com/trending">GitHub Trending</a>
+            <a class="chip" href="https://www.bbc.com/news">BBC News</a>
+            <a class="chip" href="https://news.ycombinator.com">Hacker News</a>
+            <a class="chip" href="https://developer.mozilla.org">MDN Docs</a>
+          </div>`
+        : ''
+    }
+  </main>
+  <script>
+    (function(){
+      window.parent.postMessage({ type: 'nova_proxy_title', title: document.title }, '*');
+      document.addEventListener('click', function(ev) {
+        var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
+        if (!a) return;
+        var href = a.getAttribute('href') || '';
+        if (/^https?:/i.test(href)) {
+          ev.preventDefault();
+          window.parent.postMessage({ type: 'nova_proxy_navigate', url: href }, '*');
+        }
+      }, true);
+      document.addEventListener('submit', function(ev) {
+        var form = ev.target;
+        if (!form) return;
+        ev.preventDefault();
+        var input = form.querySelector('input[name="q"]');
+        var q = input ? input.value.trim() : '';
+        if (q) {
+          window.parent.postMessage({ type: 'nova_proxy_navigate', url: 'https://www.google.com/search?q=' + encodeURIComponent(q) }, '*');
+        }
+      }, true);
+    })();
+  </script>
+</body>
+</html>`;
+  };
+
   // Live Interactive Web Proxy (rendered exclusively inside sandboxed null-origin iframe without allow-same-origin)
   app.get('/api/browser/proxy', async (req, res) => {
     try {
@@ -2039,12 +2659,33 @@ Task: ${alwaysAskQuestions ? `In 1 brief natural sentence (under 20 words), comm
       if (!target) {
         return res.status(400).send('Missing url parameter.');
       }
+
+      // Intercept Google / Bing / DuckDuckGo search URLs directly so web search always renders real clickable results
+      try {
+        const parsedTarget = await validatePublicHttpUrl(target);
+        const host = parsedTarget.hostname.toLowerCase();
+        const isGoogle = host === 'google.com' || host === 'www.google.com';
+        const isDdg = host === 'duckduckgo.com' || host === 'www.duckduckgo.com';
+        const isBing = host === 'bing.com' || host === 'www.bing.com';
+        if (isGoogle || isDdg || isBing) {
+          const q = (parsedTarget.searchParams.get('q') || '').trim();
+          const serpHtml = await renderLiveSearchPage(q, isGoogle ? 'Google Search' : 'Web Search');
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.send(serpHtml);
+        }
+      } catch (valErr) {
+        return res.status(400).send(
+          `<!doctype html><html><body style="background:#0b1019;color:#e2e8f0;font-family:sans-serif;padding:24px;"><h3>Blocked or Invalid URL</h3><p>${escapeHtml(valErr instanceof Error ? valErr.message : 'Unable to load URL')}</p></body></html>`
+        );
+      }
+
       let fetched: { finalUrl: URL; response: Response };
       try {
         fetched = await fetchPublicWithSafeRedirects(target);
       } catch (valErr) {
         return res.status(400).send(
-          `<!doctype html><html><body style="background:#0b1019;color:#e2e8f0;font-family:sans-serif;padding:24px;"><h3>Blocked or Invalid URL</h3><p>${escapeHtml(valErr instanceof Error ? valErr.message : 'Unable to load URL')}</p></body></html>`
+          `<!doctype html><html><body style="background:#0b1019;color:#e2e8f0;font-family:sans-serif;padding:24px;"><h3>Blocked or Unable to Load URL</h3><p>${escapeHtml(valErr instanceof Error ? valErr.message : 'Unable to load URL')}</p></body></html>`
         );
       }
 
@@ -2058,7 +2699,7 @@ Task: ${alwaysAskQuestions ? `In 1 brief natural sentence (under 20 words), comm
               <h3 style="margin:0 0 8px;color:#38bdf8;">Site Requires Native Chrome / Firefox Session</h3>
               <p style="margin:0 0 14px;font-size:13px;color:#94a3b8;">
                 <strong>${escapeHtml(finalUrl.hostname)}</strong> returned status ${pageRes.status} (${escapeHtml(contentType || 'non-HTML')}) for embedded sessions.
-                Switch to <strong>AI Reader</strong> or click <strong>Open External</strong> / <strong>PC</strong> in the toolbar to launch it in your full browser with saved logins.
+                Switch to <strong>AI Reader</strong> or click <strong>Open Real Browser</strong> / <strong>PC</strong> in the toolbar to launch it in your full browser with saved logins.
               </p>
               <a href="${escapeHtml(finalUrl.toString())}" target="_blank" rel="noopener noreferrer"
                 style="display:inline-block;padding:8px 14px;background:#22d3ee;color:#082f49;font-weight:600;font-size:12px;border-radius:8px;text-decoration:none;">
@@ -2071,10 +2712,21 @@ Task: ${alwaysAskQuestions ? `In 1 brief natural sentence (under 20 words), comm
 
       const rawHtml = (await pageRes.text()).slice(0, 1_500_000);
       const cleanHtml = rawHtml
-        .replace(/<meta[^>]+http-equiv=["']?(?:Content-Security-Policy|X-Frame-Options)["']?[^>]*>/gi, '');
+        .replace(/<meta[^>]+http-equiv=["']?(?:Content-Security-Policy|X-Frame-Options)["']?[^>]*>/gi, '')
+        .replace(/\sintegrity=["'][^"']*["']/gi, '')
+        .replace(/(<(?:a|form)\b[^>]*?\btarget=)["'](?:_top|_parent|_blank)["']/gi, '$1"_self"')
+        .replace(/(<img\b[^>]*?\bdata-src=["']([^"']+)["'][^>]*?)(?=>)/gi, (full, prefix, dataSrc) =>
+          /\bsrc=/.test(full) ? full : `${prefix} src="${dataSrc}"`
+        );
 
       const bridgeScript = `<script>
 (function(){
+  try {
+    if (document.title) {
+      window.parent.postMessage({ type: 'nova_proxy_title', title: document.title }, '*');
+    }
+  } catch (_) {}
+
   document.addEventListener('click', function(ev) {
     var a = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
     if (!a) return;
@@ -2110,6 +2762,18 @@ Task: ${alwaysAskQuestions ? `In 1 brief natural sentence (under 20 words), comm
       }
     } catch (_) {}
   }, true);
+
+  window.open = function(u) {
+    try {
+      if (u) {
+        var abs = new URL(String(u), document.baseURI).toString();
+        if (/^https?:/i.test(abs)) {
+          window.parent.postMessage({ type: 'nova_proxy_navigate', url: abs }, '*');
+        }
+      }
+    } catch (_) {}
+    return null;
+  };
 })();
 </script>`;
 
@@ -2775,12 +3439,21 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
   });
 
   // 6. WebSocket Bridges: Gemini Live (/ws/live) + Multi-Device Bridge (/ws/device-bridge)
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   setupDeviceBridge(app, server, wss, __dirname);
 
   wss.on('connection', (clientWs: WebSocket) => {
     let liveSession: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
     let isClosing = false;
+    const heartbeatTimer = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {
+          // ignore ping failures
+        }
+      }
+    }, 15000);
 
     const safeSend = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -2796,6 +3469,7 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
           audio?: string;
           video?: string;
           text?: string;
+          personaId?: 'gf' | 'jarvis';
           voiceName?: string;
           systemPrompt?: string;
           personaName?: string;
@@ -2806,6 +3480,7 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
           memoryPaused?: boolean;
           openApps?: string[];
           workspaceFiles?: string[];
+          recentHistory?: Array<{ role: string; text: string }>;
           toolResponse?: { id: string; name: string; response: Record<string, unknown> };
         };
 
@@ -2815,6 +3490,15 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
             return;
           }
 
+          if (liveSession) {
+            try {
+              liveSession.close();
+            } catch {
+              // ignore previous session close error
+            }
+            liveSession = null;
+          }
+
           const systemInstruction = buildSystemInstruction({
             appName: msg.appName,
             personaName: msg.personaName,
@@ -2822,10 +3506,11 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
             systemPrompt: msg.systemPrompt,
             userName: msg.userName,
             autoDelegateLargeTasks: msg.autoDelegateLargeTasks,
-            memories: msg.memories,
+            memories: Array.isArray(msg.memories) ? msg.memories.slice(0, 30) : [],
             memoryPaused: msg.memoryPaused,
-            openApps: msg.openApps,
-            workspaceFiles: msg.workspaceFiles,
+            openApps: Array.isArray(msg.openApps) ? msg.openApps.slice(0, 20) : [],
+            workspaceFiles: Array.isArray(msg.workspaceFiles) ? msg.workspaceFiles.slice(0, 25) : [],
+            recentHistory: Array.isArray(msg.recentHistory) ? msg.recentHistory.slice(-8) : [],
           });
 
           const allowedVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
@@ -2835,6 +3520,9 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
             new Promise<Awaited<ReturnType<typeof ai.live.connect>>>((resolve, reject) => {
               let settled = false;
               let opened = false;
+              let resolvedSession: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
+              let closedBeforeResolve = false;
+
               client.live
                 .connect({
                   model: 'gemini-3.8-live',
@@ -2887,33 +3575,85 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
                       }
                     },
                     onerror: (err) => {
-                      if (!opened) {
+                      const errObj = err as { message?: unknown; error?: unknown; reason?: unknown } | null;
+                      const errMsg =
+                        err instanceof Error && err.message
+                          ? err.message
+                          : errObj && typeof errObj.message === 'string' && errObj.message.trim()
+                            ? errObj.message.trim()
+                            : errObj?.error instanceof Error && errObj.error.message
+                              ? errObj.error.message
+                              : typeof errObj?.reason === 'string' && errObj.reason.trim()
+                                ? errObj.reason.trim()
+                                : 'Live session error';
+                      if (isClosing) {
                         if (!settled) {
                           settled = true;
-                          reject(err instanceof Error ? err : new Error('Live session error'));
+                          reject(new Error(errMsg));
                         }
                         return;
                       }
-                      safeSend({
-                        type: 'error',
-                        message: err instanceof Error ? err.message : 'Live session error',
-                      });
-                    },
-                    onclose: () => {
-                      if (!opened) {
+                      if (!opened || !settled) {
                         if (!settled) {
                           settled = true;
-                          reject(new Error('Live connection closed before ready'));
+                          reject(err instanceof Error ? err : new Error(errMsg));
+                        }
+                        return;
+                      }
+                      console.warn('[Live] Gemini session error:', errMsg);
+                      safeSend({
+                        type: 'error',
+                        message: errMsg,
+                      });
+                    },
+                    onclose: (ev?: { code?: number; reason?: string }) => {
+                      const closeCode = typeof ev?.code === 'number' ? ev.code : undefined;
+                      const closeReason = typeof ev?.reason === 'string' ? ev.reason : '';
+                      if (resolvedSession && liveSession === resolvedSession) {
+                        liveSession = null;
+                      }
+                      if (!opened || !settled) {
+                        closedBeforeResolve = true;
+                        if (!settled) {
+                          settled = true;
+                          reject(
+                            new Error(
+                              `Live connection closed before ready${closeCode ? ` (${closeCode}${closeReason ? `: ${closeReason}` : ''})` : ''}`
+                            )
+                          );
                         }
                         return;
                       }
                       if (!isClosing) {
-                        safeSend({ type: 'closed' });
+                        console.warn(
+                          `[Live] Upstream Gemini Live closed (code=${closeCode ?? 'n/a'}, reason=${closeReason || 'none'})`
+                        );
+                        safeSend({
+                          type: 'closed',
+                          message: closeReason
+                            ? `Live session closed (${closeReason}).`
+                            : closeCode && closeCode !== 1000
+                              ? `Live session disconnected (code ${closeCode}).`
+                              : undefined,
+                        });
                       }
                     },
                   },
                 })
                 .then((session) => {
+                  resolvedSession = session;
+                  if (closedBeforeResolve || isClosing) {
+                    try {
+                      session.close();
+                    } catch {
+                      // ignore
+                    }
+                    if (!settled) {
+                      settled = true;
+                      reject(new Error('Live connection closed during setup'));
+                    }
+                    return;
+                  }
                   if (!settled) {
                     settled = true;
                     resolve(session);
@@ -2927,51 +3667,93 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
                 });
             });
 
+          const elevenLabsJarvisActive =
+            msg.personaId === 'jarvis' && Boolean((process.env.ELEVENLABS_API_KEY || '').trim());
+
           try {
             liveSession = await connectLiveWithClient(ai);
-            safeSend({ type: 'ready' });
-          } catch {
+            if (!isClosing && clientWs.readyState === WebSocket.OPEN) {
+              safeSend({ type: 'ready', elevenLabsJarvisActive });
+            }
+          } catch (primaryErr) {
             try {
-              const v1alphaLive = new GoogleGenAI({
-                apiKey: process.env.GEMINI_API_KEY,
-                apiVersion: 'v1alpha',
-                httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-              });
-              liveSession = await connectLiveWithClient(v1alphaLive);
-              safeSend({ type: 'ready' });
-            } catch {
-              safeSend({
-                type: 'fallback_voice_mode',
-                message: 'Switched to Hands-Free Voice + Gemini TTS mode.',
-              });
+              await new Promise((r) => setTimeout(r, 250));
+              if (isClosing || clientWs.readyState !== WebSocket.OPEN) return;
+              liveSession = await connectLiveWithClient(ai);
+              if (!isClosing && clientWs.readyState === WebSocket.OPEN) {
+                safeSend({ type: 'ready', elevenLabsJarvisActive });
+              }
+            } catch (retryErr) {
+              try {
+                const v1alphaLive = new GoogleGenAI({
+                  apiKey: process.env.GEMINI_API_KEY,
+                  apiVersion: 'v1alpha',
+                  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+                });
+                liveSession = await connectLiveWithClient(v1alphaLive);
+                if (!isClosing && clientWs.readyState === WebSocket.OPEN) {
+                  safeSend({ type: 'ready', elevenLabsJarvisActive });
+                }
+              } catch (fallbackErr) {
+                console.warn(
+                  '[Live] Falling back to Voice + TTS mode:',
+                  primaryErr instanceof Error ? primaryErr.message : primaryErr,
+                  retryErr instanceof Error ? retryErr.message : retryErr,
+                  fallbackErr instanceof Error ? fallbackErr.message : fallbackErr
+                );
+                safeSend({
+                  type: 'fallback_voice_mode',
+                  message: 'Switched to Hands-Free Voice + Gemini TTS mode.',
+                });
+              }
             }
           }
-        } else if (msg.type === 'audio' && liveSession && msg.audio) {
-          liveSession.sendRealtimeInput({
-            audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
-        } else if (msg.type === 'video' && liveSession && msg.video) {
-          liveSession.sendRealtimeInput({
-            video: { data: msg.video, mimeType: 'image/jpeg' },
-          });
-        } else if (msg.type === 'text' && liveSession && msg.text) {
-          liveSession.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: msg.text }] }],
-            turnComplete: true,
-          });
-        } else if (msg.type === 'tool_result' && liveSession && msg.toolResponse) {
-          liveSession.sendToolResponse({
-            functionResponses: [
-              {
-                id: msg.toolResponse.id,
-                name: msg.toolResponse.name,
-                response: msg.toolResponse.response,
-              },
-            ],
-          });
+        } else if (msg.type === 'audio' && !isClosing && liveSession && msg.audio) {
+          try {
+            liveSession.sendRealtimeInput({
+              audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } catch {
+            // ignore trailing frame while session is closing
+          }
+        } else if (msg.type === 'video' && !isClosing && liveSession && msg.video) {
+          try {
+            liveSession.sendRealtimeInput({
+              video: { data: msg.video, mimeType: 'image/jpeg' },
+            });
+          } catch {
+            // ignore trailing frame while session is closing
+          }
+        } else if (msg.type === 'text' && !isClosing && liveSession && msg.text) {
+          try {
+            liveSession.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: msg.text }] }],
+              turnComplete: true,
+            });
+          } catch {
+            // ignore if upstream session closed concurrently
+          }
+        } else if (msg.type === 'tool_result' && !isClosing && liveSession && msg.toolResponse) {
+          try {
+            liveSession.sendToolResponse({
+              functionResponses: [
+                {
+                  id: msg.toolResponse.id,
+                  name: msg.toolResponse.name,
+                  response: msg.toolResponse.response,
+                },
+              ],
+            });
+          } catch {
+            // ignore if upstream session closed concurrently
+          }
         } else if (msg.type === 'stop') {
           isClosing = true;
-          liveSession?.close();
+          try {
+            liveSession?.close();
+          } catch {
+            // ignore
+          }
           liveSession = null;
         }
       } catch (err) {
@@ -2984,6 +3766,7 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
 
     clientWs.on('close', () => {
       isClosing = true;
+      clearInterval(heartbeatTimer);
       try {
         liveSession?.close();
       } catch {
@@ -2999,8 +3782,9 @@ Write a structured 3-5 line briefing covering greeting, top priority/focus remin
       server: {
         middlewareMode: true,
         hmr: false,
-        allowedHosts: true,
         ws: { server },
+        watch: null,
+        allowedHosts: true,
       },
       appType: 'spa',
     });
