@@ -1,20 +1,27 @@
-import { useState, type FormEvent } from 'react';
+import { useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   Camera,
   Hand,
   Layers,
   Maximize2,
   Minimize2,
+  Minus,
+  Pin,
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
-import { VisualDiagram } from '../types/stonic';
+import { VisualDiagram, WindowState } from '../types/stonic';
 
 interface VisualHubProps {
   assistantName: string;
   diagram: VisualDiagram | null;
   loading: boolean;
   cameraAwareness: boolean;
+  windowState?: WindowState;
+  onWindowStateChange?: (next: WindowState) => void;
+  isDetached?: boolean;
+  onDockWindow?: () => void;
+  onHeaderPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onRequestVisual: (topic: string, category?: string) => void;
   onClearVisual: () => void;
   onToggleCamera: () => void;
@@ -35,6 +42,11 @@ export function VisualHub({
   diagram,
   loading,
   cameraAwareness,
+  windowState,
+  onWindowStateChange,
+  isDetached = false,
+  onDockWindow,
+  onHeaderPointerDown,
   onRequestVisual,
   onClearVisual,
   onToggleCamera,
@@ -43,7 +55,15 @@ export function VisualHub({
   const [subTab, setSubTab] = useState<'visual' | 'gesture'>('visual');
   const [selectedMode, setSelectedMode] = useState('Explain');
   const [explainInput, setExplainInput] = useState('');
-  const [expanded, setExpanded] = useState(false);
+  const [internalWindowState, setInternalWindowState] = useState<WindowState>('normal');
+
+  const currentWindowState = windowState ?? internalWindowState;
+  const setWindowState = (next: WindowState) => {
+    if (onWindowStateChange) onWindowStateChange(next);
+    else setInternalWindowState(next);
+  };
+  const expanded = currentWindowState === 'maximized';
+  const minimized = currentWindowState === 'minimized';
 
   const handleExplainSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -55,19 +75,28 @@ export function VisualHub({
   return (
     <section
       style={
-        expanded
+        expanded || minimized
           ? undefined
           : {
               clipPath:
-                'polygon(10px 0, calc(100% - 10px) 0, 100% 10px, 100% calc(100% - 10px), calc(100% - 10px) 100%, 10px 100%, 0 calc(100% - 10px), 0 10px)',
+                'polygon(10px 0, calc(100% - 10px) 0, 100% 10px, 100% calc(100% - 10px), calc(100% - 10px) 100%, 10px 100%, 0 calc(100% - 10px), 0 12px)',
             }
       }
       className={`bg-[#070D14]/95 border border-cyan-500/20 flex flex-col overflow-hidden transition-all ${
-        expanded ? 'fixed inset-6 z-40 rounded-xl shadow-2xl' : 'rounded-sm h-full min-h-0 flex-1'
+        expanded
+          ? 'fixed inset-6 z-40 rounded-xl shadow-2xl'
+          : minimized
+            ? 'rounded-xl shrink-0'
+            : 'rounded-sm h-full min-h-0 flex-1'
       }`}
     >
       {/* Header Bar */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.06] gap-2">
+      <div
+        onPointerDown={onHeaderPointerDown}
+        className={`flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.06] gap-2 ${
+          onHeaderPointerDown ? 'cursor-grab active:cursor-grabbing select-none' : ''
+        }`}
+      >
         <div className="flex items-center gap-2 text-xs min-w-0">
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -84,35 +113,37 @@ export function VisualHub({
         </div>
 
         {/* Center Switcher: Visual Hub | Gesture */}
-        <div className="flex items-center bg-[#0A131C] border border-white/10 rounded-full p-0.5 text-[10px] shrink-0">
-          <button
-            type="button"
-            onClick={() => setSubTab('visual')}
-            className={`px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors ${
-              subTab === 'visual'
-                ? 'bg-cyan-500/15 text-cyan-200'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Layers className="w-3 h-3" />
-            <span>Visual Hub</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('gesture')}
-            className={`px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors ${
-              subTab === 'gesture'
-                ? 'bg-cyan-500/15 text-cyan-200'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Hand className="w-3 h-3" />
-            <span>Gesture</span>
-          </button>
-        </div>
+        {!minimized && (
+          <div className="flex items-center bg-[#0A131C] border border-white/10 rounded-full p-0.5 text-[10px] shrink-0">
+            <button
+              type="button"
+              onClick={() => setSubTab('visual')}
+              className={`px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors ${
+                subTab === 'visual'
+                  ? 'bg-cyan-500/15 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              <span>Visual Hub</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('gesture')}
+              className={`px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors ${
+                subTab === 'gesture'
+                  ? 'bg-cyan-500/15 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Hand className="w-3 h-3" />
+              <span>Gesture</span>
+            </button>
+          </div>
+        )}
 
         <div className="flex items-center gap-1 shrink-0">
-          {diagram && subTab === 'visual' && (
+          {diagram && subTab === 'visual' && !minimized && (
             <button
               type="button"
               onClick={onClearVisual}
@@ -122,10 +153,28 @@ export function VisualHub({
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
           )}
+          {isDetached && onDockWindow && (
+            <button
+              type="button"
+              onClick={onDockWindow}
+              title="Dock back into Workspace Grid"
+              className="p-1 rounded-md text-cyan-300 hover:text-white hover:bg-cyan-500/15"
+            >
+              <Pin className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setExpanded((e) => !e)}
-            title={expanded ? 'Restore size' : 'Expand Visual Hub'}
+            onClick={() => setWindowState(minimized ? 'normal' : 'minimized')}
+            title={minimized ? 'Restore Visual Hub' : 'Minimize Visual Hub'}
+            className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/5"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setWindowState(expanded ? 'normal' : 'maximized')}
+            title={expanded ? 'Restore size' : 'Maximize Visual Hub'}
             className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/5"
           >
             {expanded ? (
@@ -138,6 +187,7 @@ export function VisualHub({
       </div>
 
       {/* Body */}
+      {!minimized && (
       <div className="flex-1 min-h-0 p-3 flex flex-col justify-between gap-2.5 overflow-y-auto">
         {subTab === 'visual' ? (
           loading ? (
@@ -364,6 +414,7 @@ export function VisualHub({
           </form>
         )}
       </div>
+      )}
     </section>
   );
 }

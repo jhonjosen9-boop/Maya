@@ -225,6 +225,70 @@ let activeTtsSource: AudioBufferSourceNode | null = null;
 let sharedTtsAnalyser: AnalyserNode | null = null;
 let sharedTtsFreqData: Uint8Array<ArrayBuffer> | null = null;
 
+export type SpokenLanguage = 'bn' | 'hi' | 'en';
+
+export function resolveSpokenLanguage(
+  text: string,
+  personaId: 'gf' | 'jarvis'
+): SpokenLanguage {
+  const hasBengali = /[\u0980-\u09FF]/.test(text);
+  const hasHindi = /[\u0900-\u097F]/.test(text);
+
+  if (personaId === 'gf') {
+    // GF Mode locks preferred speech language primarily to Bangla
+    if (hasHindi && !hasBengali && !/[a-zA-Z]/.test(text)) {
+      return 'hi';
+    }
+    return 'bn';
+  }
+
+  // JARVIS Mode locks preferred speech language strictly to Hindi
+  if (hasBengali && !hasHindi && !/[a-zA-Z]/.test(text)) {
+    return 'bn';
+  }
+  return 'hi';
+}
+
+export function playLanguageSwitchPing(language: SpokenLanguage): void {
+  try {
+    unlockAudioPlayback();
+    if (!sharedTtsCtx || sharedTtsCtx.state === 'closed') return;
+    if (sharedTtsCtx.state === 'suspended') {
+      void sharedTtsCtx.resume().catch(() => {});
+    }
+
+    const ctx = sharedTtsCtx;
+    const now = ctx.currentTime + 0.01;
+    const profile: Record<SpokenLanguage, { freqs: [number, number]; wave: OscillatorType }> = {
+      bn: { freqs: [523.25, 659.25], wave: 'sine' }, // Warm C5 -> E5 for Bangla
+      hi: { freqs: [587.33, 739.99], wave: 'sine' }, // Bright D5 -> F#5 for Hindi
+      en: { freqs: [659.25, 880.0], wave: 'triangle' }, // Crisp E5 -> A5 for English
+    };
+    const { freqs, wave } = profile[language];
+
+    freqs.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + idx * 0.065;
+      const dur = idx === 0 ? 0.085 : 0.12;
+
+      osc.type = wave;
+      osc.frequency.setValueAtTime(freq, start);
+
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(wave === 'triangle' ? 0.032 : 0.045, start + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + dur + 0.015);
+    });
+  } catch {
+    // Ignore audio context errors when autoplay is restricted
+  }
+}
+
 export function unlockAudioPlayback() {
   try {
     if (!sharedTtsCtx || sharedTtsCtx.state === 'closed') {

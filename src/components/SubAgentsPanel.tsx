@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -6,28 +6,68 @@ import {
   ChevronUp,
   ExternalLink,
   Loader2,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Pin,
 } from 'lucide-react';
-import { SubAgentTask } from '../types/stonic';
+import { SubAgentTask, WindowState } from '../types/stonic';
 
 interface SubAgentsPanelProps {
   tasks: SubAgentTask[];
+  windowState?: WindowState;
+  onWindowStateChange?: (next: WindowState) => void;
+  isDetached?: boolean;
+  onDockWindow?: () => void;
+  onHeaderPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
 }
 
-export function SubAgentsPanel({ tasks }: SubAgentsPanelProps) {
+export function SubAgentsPanel({
+  tasks,
+  windowState,
+  onWindowStateChange,
+  isDetached = false,
+  onDockWindow,
+  onHeaderPointerDown,
+}: SubAgentsPanelProps) {
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [internalWindowState, setInternalWindowState] = useState<WindowState>('normal');
+
+  const currentWindowState = windowState ?? internalWindowState;
+  const setWindowState = (next: WindowState) => {
+    if (onWindowStateChange) onWindowStateChange(next);
+    else setInternalWindowState(next);
+  };
+  const expanded = currentWindowState === 'maximized';
+  const minimized = currentWindowState === 'minimized';
 
   const activeTask = tasks[0];
 
   return (
     <section
-      style={{
-        clipPath:
-          'polygon(10px 0, calc(100% - 10px) 0, 100% 10px, 100% calc(100% - 10px), calc(100% - 10px) 100%, 10px 100%, 0 calc(100% - 10px), 0 10px)',
-      }}
-      className="bg-[#070D14]/95 border border-cyan-500/20 rounded-sm flex flex-col overflow-hidden h-full min-h-0 flex-1"
+      style={
+        expanded || minimized
+          ? undefined
+          : {
+              clipPath:
+                'polygon(10px 0, calc(100% - 10px) 0, 100% 10px, 100% calc(100% - 10px), calc(100% - 10px) 100%, 10px 100%, 0 calc(100% - 10px), 0 10px)',
+            }
+      }
+      className={`bg-[#070D14]/95 border border-cyan-500/20 flex flex-col overflow-hidden transition-all ${
+        expanded
+          ? 'fixed inset-6 z-40 rounded-xl shadow-2xl'
+          : minimized
+            ? 'rounded-xl shrink-0'
+            : 'rounded-sm h-full min-h-0 flex-1'
+      }`}
     >
       {/* Header */}
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/[0.06]">
+      <div
+        onPointerDown={onHeaderPointerDown}
+        className={`flex items-center justify-between px-4 py-2.5 border-b border-white/[0.06] gap-2 ${
+          onHeaderPointerDown ? 'cursor-grab active:cursor-grabbing select-none' : ''
+        }`}
+      >
         <div className="flex items-center gap-2 text-xs min-w-0">
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -39,12 +79,41 @@ export function SubAgentsPanel({ tasks }: SubAgentsPanelProps) {
           </span>
         </div>
 
-        <span className="text-[10px] font-mono text-slate-500 tabular-nums shrink-0">
-          {tasks.filter((t) => t.status === 'working').length} active
-        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+            {tasks.filter((t) => t.status === 'working').length} active
+          </span>
+          {isDetached && onDockWindow && (
+            <button
+              type="button"
+              onClick={onDockWindow}
+              title="Dock back into Workspace Grid"
+              className="p-1 rounded-md text-cyan-300 hover:text-white hover:bg-cyan-500/15"
+            >
+              <Pin className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setWindowState(minimized ? 'normal' : 'minimized')}
+            title={minimized ? 'Restore Background Worker' : 'Minimize Background Worker'}
+            className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/5"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setWindowState(expanded ? 'normal' : 'maximized')}
+            title={expanded ? 'Restore size' : 'Maximize Background Worker'}
+            className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/5"
+          >
+            {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+        </div>
       </div>
 
       {/* Body */}
+      {!minimized && (
       <div className="flex-1 min-h-0 p-3 overflow-y-auto flex flex-col">
         {tasks.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center text-center px-4 py-6">
@@ -148,6 +217,7 @@ export function SubAgentsPanel({ tasks }: SubAgentsPanelProps) {
           </div>
         )}
       </div>
+      )}
     </section>
   );
 }

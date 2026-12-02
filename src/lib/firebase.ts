@@ -8,6 +8,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  disableNetwork,
   doc,
   getDoc,
   getDocFromServer,
@@ -57,11 +58,140 @@ export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 
+const FIRESTORE_QUOTA_PAUSE_KEY = `stonic_fs_write_paused_${firebaseConfig.projectId}_${firebaseConfig.firestoreDatabaseId}`;
+
+function getCurrentUtcDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function readPersistedQuotaPause(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = window.localStorage.getItem(FIRESTORE_QUOTA_PAUSE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { utcDate?: string };
+    if (parsed?.utcDate === getCurrentUtcDate()) {
+      return true;
+    }
+    window.localStorage.removeItem(FIRESTORE_QUOTA_PAUSE_KEY);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function persistQuotaPauseForToday(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      FIRESTORE_QUOTA_PAUSE_KEY,
+      JSON.stringify({ utcDate: getCurrentUtcDate() })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+let firestoreWritePaused = readPersistedQuotaPause();
+let firestoreQuotaNoticeSent = false;
+const firestoreQuotaListeners = new Set<(message: string) => void>();
+
+export function getFirestoreQuotaNotice(): string {
+  return `Firestore free daily write quota exceeded for project "${firebaseConfig.projectId}". Cloud writes are paused until the daily reset; local storage remains active. See Spark plan limits at https://firebase.google.com/pricing#cloud-firestore.`;
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'resource-exhausted' ||
+    /resource-exhausted|quota limit exceeded|quota exceeded/i.test(msg)
+  );
+}
+
+export function isFirestoreWritePaused(): boolean {
+  return firestoreWritePaused;
+}
+
+export function onFirestoreWriteQuotaExceeded(cb: (message: string) => void): () => void {
+  firestoreQuotaListeners.add(cb);
+  return () => {
+    firestoreQuotaListeners.delete(cb);
+  };
+}
+
+function pauseFirestoreWritesDueToQuota(options?: { abortNetwork?: boolean }): void {
+  firestoreWritePaused = true;
+  persistQuotaPauseForToday();
+
+  if (memoryFlushTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(memoryFlushTimer);
+    memoryFlushTimer = null;
+  }
+  pendingMemoryOpsByUid.clear();
+
+  // Halt Firestore's internal WriteStream backoff retry loop immediately
+  if (options?.abortNetwork) {
+    void disableNetwork(db).catch(() => {});
+  }
+
+  if (!firestoreQuotaNoticeSent) {
+    firestoreQuotaNoticeSent = true;
+    const notice = getFirestoreQuotaNotice();
+    for (const cb of firestoreQuotaListeners) {
+      try {
+        cb(notice);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+}
+
+let quotaConsoleObserverInstalled = false;
+function installFirestoreQuotaConsoleObserver(): void {
+  if (quotaConsoleObserverInstalled || typeof window === 'undefined' || typeof console === 'undefined') {
+    return;
+  }
+  quotaConsoleObserverInstalled = true;
+  const originalConsoleError = console.error.bind(console);
+  console.error = (...args: unknown[]) => {
+    const joined = args
+      .map((a) => {
+        if (typeof a === 'string') return a;
+        if (a instanceof Error) return `${a.name}: ${a.message}`;
+        if (typeof a === 'object' && a !== null && 'code' in a) {
+          return `${String((a as { code?: unknown }).code)} ${String(a)}`;
+        }
+        return String(a ?? '');
+      })
+      .join(' ');
+
+    const isSdkQuotaLog =
+      /@firebase\/firestore/i.test(joined) &&
+      (/resource-exhausted|quota limit exceeded|using maximum backoff delay/i.test(joined));
+
+    if (isSdkQuotaLog) {
+      const wasAlreadyPaused = firestoreWritePaused;
+      pauseFirestoreWritesDueToQuota({ abortNetwork: true });
+      if (!wasAlreadyPaused) {
+        console.warn('[Firestore Quota]', getFirestoreQuotaNotice());
+      }
+      return;
+    }
+    originalConsoleError(...args);
+  };
+}
+installFirestoreQuotaConsoleObserver();
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    pauseFirestoreWritesDueToQuota({ abortNetwork: true });
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
@@ -112,7 +242,7 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 export async function ensureUserProfileDoc(user: User): Promise<void> {
-  if (!user.emailVerified) return;
+  if (!user.emailVerified || firestoreWritePaused) return;
   const userPath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   const displayName = (user.displayName || user.email?.split('@')[0] || 'Nova User').slice(0, 100);
@@ -132,6 +262,13 @@ export async function ensureUserProfileDoc(user: User): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
+      const existing = snap.data() as { displayName?: string; photoURL?: string };
+      if (
+        existing.displayName === displayName &&
+        (existing.photoURL || undefined) === photoURL
+      ) {
+        return;
+      }
       await updateDoc(ref, {
         displayName,
         ...(photoURL ? { photoURL } : {}),
@@ -228,6 +365,7 @@ export function queueMemoryUpsert(
   item: MemoryItem,
   options?: { immediate?: boolean }
 ): void {
+  if (firestoreWritePaused) return;
   const safeContent = item.content.trim().slice(0, 1000);
   if (!safeContent) return;
   const docId = sanitizeFirestoreId(item.id);
@@ -251,6 +389,7 @@ export function queueMemoryUpsertsBatch(
   items: MemoryItem[],
   options?: { immediate?: boolean }
 ): void {
+  if (firestoreWritePaused) return;
   const map = getPendingMap(uid);
   let queuedCount = 0;
   for (const item of items) {
@@ -281,6 +420,7 @@ export function queueMemoryDelete(
   memoryId: string,
   options?: { immediate?: boolean }
 ): void {
+  if (firestoreWritePaused) return;
   const docId = sanitizeFirestoreId(memoryId);
   const pending = getPendingMap(uid);
   const known = getKnownSet(uid);
@@ -304,13 +444,17 @@ export function queueMemoryDelete(
 }
 
 export async function flushMemorySyncBatch(targetUid?: string): Promise<number> {
+  if (firestoreWritePaused) {
+    pendingMemoryOpsByUid.clear();
+    return 0;
+  }
   if (memoryFlushInFlight) {
     await memoryFlushInFlight;
   }
 
   const runFlush = async (): Promise<number> => {
     const currentUser = auth.currentUser;
-    if (!currentUser || !currentUser.emailVerified) return 0;
+    if (!currentUser || !currentUser.emailVerified || firestoreWritePaused) return 0;
 
     const uids = targetUid ? [targetUid] : Array.from(pendingMemoryOpsByUid.keys());
     let totalCommitted = 0;
@@ -372,7 +516,10 @@ export async function flushMemorySyncBatch(targetUid?: string): Promise<number> 
           }
           totalCommitted += chunkOps;
         } catch (error) {
-          // Re-queue failed chunk so transient network issues are not lost
+          if (isFirestoreQuotaError(error)) {
+            handleFirestoreError(error, OperationType.WRITE, `users/${uid}/memories`);
+          }
+          // Re-queue failed chunk only for transient network issues (never quota exhaustion)
           const targetMap = getPendingMap(uid);
           for (const [docId, op] of chunk) {
             if (!targetMap.has(docId)) {
@@ -461,6 +608,7 @@ export async function loadChatsFromFirestore(uid: string): Promise<ChatMessage[]
 }
 
 export async function saveChatToFirestore(uid: string, msg: ChatMessage): Promise<void> {
+  if (firestoreWritePaused) return;
   const docId = sanitizeFirestoreId(msg.id);
   const path = `users/${uid}/chats/${docId}`;
   const cleanText = msg.text.trim().slice(0, 8000);
@@ -495,6 +643,7 @@ export async function saveArcadeScoreToFirestore(
   wave: number,
   mode: 'standard' | 'overdrive'
 ): Promise<void> {
+  if (firestoreWritePaused) return;
   const path = `users/${uid}/scores/${mode}`;
   const ref = doc(db, 'users', uid, 'scores', mode);
   const clampedScore = Math.max(0, Math.min(100000000, Math.round(score)));

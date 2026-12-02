@@ -55,8 +55,8 @@ export function CircuitMenu({
   ];
 
   return (
-    <div key={`circuit-enter-${entranceKey}`} className="relative flex items-center shrink-0 pt-6">
-      <div className="flex flex-col gap-2 z-10 w-[134px]">
+    <div key={`circuit-enter-${entranceKey}`} className="relative flex items-center shrink-0 pt-2 sm:pt-6">
+      <div className="flex flex-col gap-1.5 sm:gap-2 z-10 w-[106px] sm:w-[134px]">
         {nodes.map((node, index) => {
           const Icon = node.icon;
           const isActive = activePanel === node.id;
@@ -70,14 +70,14 @@ export function CircuitMenu({
                   'polygon(6px 0, calc(100% - 6px) 0, 100% 6px, 100% calc(100% - 6px), calc(100% - 6px) 100%, 6px 100%, 0 calc(100% - 6px), 0 6px)',
                 animationDelay: `${40 + index * 55}ms`,
               }}
-              className={`animate-hud-node group relative flex items-center gap-2 px-2.5 py-1.5 border bg-gradient-to-r from-[#0A1520]/95 to-[#070E16]/95 transition-all text-left cursor-pointer ${
+              className={`animate-hud-node group relative flex items-center gap-1.5 sm:gap-2 px-1.5 sm:px-2.5 py-1 sm:py-1.5 border bg-gradient-to-r from-[#0A1520]/95 to-[#070E16]/95 transition-all text-left cursor-pointer ${
                 node.border
               } ${isActive ? 'ring-1 ring-white/25 bg-[#0D1A26]' : ''}`}
             >
-              <div className={`p-1 rounded ${node.bg} ${node.color}`}>
-                <Icon className="w-3 h-3" />
+              <div className={`p-1 rounded shrink-0 ${node.bg} ${node.color}`}>
+                <Icon className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
               </div>
-              <span className="font-mono text-[10px] font-semibold tracking-[0.13em] text-slate-200 group-hover:text-white">
+              <span className="font-mono text-[9px] sm:text-[10px] font-semibold tracking-[0.07em] sm:tracking-[0.13em] text-slate-200 group-hover:text-white truncate">
                 {node.label}
               </span>
               <span

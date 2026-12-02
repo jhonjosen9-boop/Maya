@@ -6,8 +6,36 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  let hmrDisabled = process.env.DISABLE_HMR === 'true';
+
   return {
     plugins: [
+      {
+        name: 'pwa-dev-sw-no-hmr-fix',
+        apply: 'serve',
+        enforce: 'pre',
+        configResolved(config) {
+          if (config.server?.hmr === false) {
+            hmrDisabled = true;
+          }
+        },
+        load(id) {
+          if (
+            hmrDisabled &&
+            (id === '\0/@vite-plugin-pwa/pwa-entry-point-loaded' ||
+              id === '/@vite-plugin-pwa/pwa-entry-point-loaded')
+          ) {
+            return `export default function registerDevSW() {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    navigator.serviceWorker
+      .register('/dev-sw.js?dev-sw', { scope: '/', type: 'classic' })
+      .catch(() => {});
+  }
+}
+`;
+          }
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -45,7 +73,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
         },

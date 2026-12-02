@@ -1,0 +1,7 @@
+2026/12/02-12:38:15.286 4ec Reusing MANIFEST /app/applet/.nova-browser-profile/Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb/MANIFEST-000001
+2026/12/02-12:38:15.286 4ec Recovering log #3
+2026/12/02-12:38:15.297 4ec Reusing old log /app/applet/.nova-browser-profile/Default/IndexedDB/https_www.youtube.com_0.indexeddb.leveldb/000003.log 
+2026/12/02-12:38:16.036 4f3 Level-0 table #5: started
+2026/12/02-12:38:16.316 4f3 Level-0 table #5: 1148391 bytes OK
+2026/12/02-12:38:16.317 4f3 Delete type=0 #3
+2026/12/02-12:38:16.319 4f0 Manual compaction at level-0 from '\x00\x02\x00\x00\x00' @ 72057594037927935 : 1 .. '\x00\x03\x00\x00\x00' @ 0 : 0; will stop at (end)

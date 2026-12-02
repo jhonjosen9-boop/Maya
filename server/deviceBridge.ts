@@ -83,7 +83,8 @@ export function setupDeviceBridge(
   app: Express,
   server: http.Server,
   liveWss: WebSocketServer,
-  rootDir: string
+  rootDir: string,
+  browserWss?: WebSocketServer
 ) {
   let pairingCode = generatePairingCode();
   const agents = new Map<string, { ws: WebSocket; info: BridgeDeviceRecord }>();
@@ -392,6 +393,10 @@ export function setupDeviceBridge(
     } else if (reqUrl.pathname === '/ws/device-bridge') {
       bridgeWss.handleUpgrade(request, socket, head, (ws) => {
         bridgeWss.emit('connection', ws, request);
+      });
+    } else if (reqUrl.pathname === '/ws/browser' && browserWss) {
+      browserWss.handleUpgrade(request, socket, head, (ws) => {
+        browserWss.emit('connection', ws, request);
       });
     } else if (
       process.env.NODE_ENV !== 'production' &&

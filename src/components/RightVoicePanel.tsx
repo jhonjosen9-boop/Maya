@@ -1,19 +1,24 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   Activity,
+  ArrowRight,
   AudioLines,
   Bot,
   Camera,
   CameraOff,
   Check,
   CheckCircle2,
+  CloudRain,
   Compass,
   Copy,
   Database,
+  Droplets,
   Edit3,
   ExternalLink,
   FileAudio,
+  Flame,
   Gauge,
+  Heart,
   History,
   ImagePlus,
   Loader2,
@@ -21,31 +26,170 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Minus,
+  Moon,
   Paperclip,
+  Pin,
   Play,
   Plus,
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
+  Smile,
   Sparkles,
   Square,
   Terminal,
   Trash2,
+  TrendingUp,
+  UserCheck,
+  Users,
   Volume2,
   X,
+  Zap,
 } from 'lucide-react';
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import {
   ChatMessage,
   ChatModelTier,
   CompanionState,
+  EmotionEngineSettings,
+  EmotionalState,
   ExecutedAction,
   JarvisTtsTelemetrySnapshot,
   PersonaProfile,
+  SpeakerType,
   SubAgentTask,
   SystemLogEntry,
   VirtualFile,
   VoiceCommandEntry,
+  WindowState,
 } from '../types/stonic';
+import { analyzeMayaEmotions, MAYA_MOODS, type MayaMoodId } from '../utils/emotionAnalyzer';
+import { EMOTION_CATALOG, formatIntensityBandLabel } from '../utils/emotionEngine';
+
+export type RightPanelTab =
+  | 'chats'
+  | 'emotions'
+  | 'mood-graph'
+  | 'logs'
+  | 'notes'
+  | 'tasks'
+  | 'vox';
+
+interface MoodChartPoint {
+  index: number;
+  timeLabel: string;
+  fullTime: string;
+  moodId: MayaMoodId;
+  moodLabel: string;
+  banglaLabel: string;
+  dotColor: string;
+  shifted: boolean;
+  intensity: number;
+  affection: number;
+  care: number;
+  playfulness: number;
+  longing: number;
+  anger: number;
+  triggerText: string;
+}
+
+const SIGNAL_SERIES = [
+  { key: 'affection', label: 'Affection', color: '#fb7185' },
+  { key: 'care', label: 'Care', color: '#34d399' },
+  { key: 'playfulness', label: 'Playfulness', color: '#fbbf24' },
+  { key: 'longing', label: 'Obhiman', color: '#c084fc' },
+  { key: 'anger', label: 'Rag / Anger', color: '#f87171' },
+] as const;
+
+type SignalKey = (typeof SIGNAL_SERIES)[number]['key'];
+
+function MoodGraphTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload: MoodChartPoint; name?: string; value?: number; color?: string }>;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const point = payload[0].payload;
+  return (
+    <div className="bg-[#050B12]/95 border border-white/15 rounded-xl px-3 py-2.5 shadow-xl text-[11px] max-w-[235px] space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-slate-100 flex items-center gap-1.5">
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: point.dotColor }}
+          />
+          <span>{point.moodLabel}</span>
+        </span>
+        <span className="font-mono text-[10px] text-slate-400 tabular-nums">{point.fullTime}</span>
+      </div>
+      <div className="text-[10px] text-slate-400">
+        {point.banglaLabel}
+        <span aria-hidden="true"> · </span>
+        <span className="font-mono text-slate-200 tabular-nums">{point.intensity}% intensity</span>
+      </div>
+      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 pt-1 border-t border-white/[0.08] font-mono text-[10px] tabular-nums">
+        <span className="text-rose-300">Affection: {point.affection}%</span>
+        <span className="text-emerald-300">Care: {point.care}%</span>
+        <span className="text-amber-300">Playful: {point.playfulness}%</span>
+        <span className="text-violet-300">Obhiman: {point.longing}%</span>
+        <span className="text-red-300">Rag: {point.anger}%</span>
+      </div>
+      {point.triggerText && (
+        <div className="text-[10px] text-slate-400 truncate pt-1 border-t border-white/[0.06]">
+          Trigger: <span className="text-slate-300">{point.triggerText}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function renderMoodIcon(moodId: MayaMoodId, className = 'w-3.5 h-3.5') {
+  switch (moodId) {
+    case 'affectionate':
+    case 'romantic':
+      return <Heart className={className} />;
+    case 'playful':
+    case 'cheerful':
+    case 'happy':
+      return <Smile className={className} />;
+    case 'crying':
+      return <Droplets className={className} />;
+    case 'quiet':
+    case 'sad':
+    case 'nostalgic':
+      return <CloudRain className={className} />;
+    case 'frustrated':
+    case 'serious':
+      return <Zap className={className} />;
+    case 'worried':
+    case 'motivated':
+    case 'curious':
+      return <Sparkles className={className} />;
+    case 'excited':
+    case 'energetic':
+      return <Flame className={className} />;
+    case 'shy':
+      return <Heart className={className} />;
+    case 'calm':
+    case 'peaceful':
+    case 'thoughtful':
+    case 'sleepy':
+    default:
+      return <Moon className={className} />;
+  }
+}
 
 interface RightVoicePanelProps {
   persona: PersonaProfile;
@@ -93,6 +237,18 @@ interface RightVoicePanelProps {
   onTriggerBriefing?: () => void;
   jarvisTelemetry?: JarvisTtsTelemetrySnapshot | null;
   onRefreshJarvisTelemetry?: () => void;
+  windowState?: WindowState;
+  onWindowStateChange?: (next: WindowState) => void;
+  isDetached?: boolean;
+  onDockWindow?: () => void;
+  onHeaderPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  activeTab?: RightPanelTab;
+  onTabChange?: (tab: RightPanelTab) => void;
+  activeSpeaker?: { type: SpeakerType; name: string };
+  onChangeActiveSpeaker?: (next: { type: SpeakerType; name: string }) => void;
+  hasVoicePrint?: boolean;
+  emotionalState?: EmotionalState | null;
+  emotionSettings?: EmotionEngineSettings | null;
 }
 
 export function RightVoicePanel({
@@ -141,12 +297,38 @@ export function RightVoicePanel({
   onTriggerBriefing,
   jarvisTelemetry,
   onRefreshJarvisTelemetry,
+  windowState,
+  onWindowStateChange,
+  isDetached = false,
+  onDockWindow,
+  onHeaderPointerDown,
+  activeTab,
+  onTabChange,
+  activeSpeaker,
+  onChangeActiveSpeaker,
+  hasVoicePrint = false,
+  emotionalState = null,
+  emotionSettings = null,
 }: RightVoicePanelProps) {
-  const [tab, setTab] = useState<'chats' | 'logs' | 'notes' | 'tasks' | 'vox'>('chats');
-  const [expanded, setExpanded] = useState(false);
+  const [internalTab, setInternalTab] = useState<RightPanelTab>('chats');
+  const [internalWindowState, setInternalWindowState] = useState<WindowState>('normal');
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: RightPanelTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
+  const currentWindowState = windowState ?? internalWindowState;
+  const setWindowState = (next: WindowState) => {
+    setInternalWindowState(next);
+    onWindowStateChange?.(next);
+  };
+  const expanded = currentWindowState === 'maximized';
+  const minimized = currentWindowState === 'minimized';
   const [input, setInput] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [speakerFilter, setSpeakerFilter] = useState<'all' | 'owner' | 'guest'>('all');
+  const [guestNameDraft, setGuestNameDraft] = useState('Guest');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingUploadImg, setPendingUploadImg] = useState<string | null>(null);
   const [transcribingAudio, setTranscribingAudio] = useState(false);
@@ -154,21 +336,101 @@ export function RightVoicePanel({
   const [noteBody, setNoteBody] = useState('');
   const [editingMainName, setEditingMainName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [moodChartMode, setMoodChartMode] = useState<'signals' | 'intensity'>('signals');
+  const [visibleSignals, setVisibleSignals] = useState<Record<SignalKey, boolean>>({
+    affection: true,
+    care: true,
+    playfulness: true,
+    longing: true,
+    anger: true,
+  });
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
 
+  const lastMessage = messages[messages.length - 1];
+  const lastMessageText = lastMessage?.text || '';
+  const isLastMessageStreaming = Boolean(lastMessage?.isStreaming);
+
   useEffect(() => {
-    if (tab === 'chats' && !searchQuery.trim()) {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (activeSpeaker?.type === 'guest' && activeSpeaker.name) {
+      setGuestNameDraft(activeSpeaker.name);
     }
-  }, [tab, messages.length, liveInputTranscript, liveOutputTranscript, searchQuery]);
+  }, [activeSpeaker?.type, activeSpeaker?.name]);
+
+  useEffect(() => {
+    if (tab === 'chats' && !searchQuery.trim() && speakerFilter === 'all') {
+      chatEndRef.current?.scrollIntoView({
+        behavior: isLastMessageStreaming ? 'auto' : 'smooth',
+        block: 'end',
+      });
+    }
+  }, [tab, messages.length, lastMessageText, isLastMessageStreaming, liveInputTranscript, liveOutputTranscript, searchQuery, speakerFilter]);
+
+  const hasGuestMessages = useMemo(
+    () => messages.some((m) => m.speakerType === 'guest'),
+    [messages]
+  );
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return messages;
-    return messages.filter((m) => m.text.toLowerCase().includes(q));
-  }, [messages, searchQuery]);
+    return messages.filter((m) => {
+      if (speakerFilter === 'owner' && m.speakerType === 'guest') return false;
+      if (speakerFilter === 'guest' && m.speakerType !== 'guest') return false;
+      if (q && !m.text.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [messages, searchQuery, speakerFilter]);
+
+  const emotionSnapshot = useMemo(
+    () => analyzeMayaEmotions(messages, emotionalState, emotionSettings),
+    [messages, emotionalState, emotionSettings]
+  );
+
+  const moodChartData = useMemo<MoodChartPoint[]>(() => {
+    return emotionSnapshot.chartLogs.map((entry, idx) => {
+      const date = new Date(entry.timestamp);
+      const timeLabel = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const fullTime = date.toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      return {
+        index: idx + 1,
+        timeLabel: `${idx + 1}. ${timeLabel}`,
+        fullTime,
+        moodId: entry.mood.id,
+        moodLabel: entry.mood.label,
+        banglaLabel: entry.mood.banglaLabel,
+        dotColor: entry.mood.dotColor,
+        shifted: entry.shifted,
+        intensity: entry.intensity,
+        affection: entry.dimensions.affection,
+        care: entry.dimensions.care,
+        playfulness: entry.dimensions.playfulness,
+        longing: entry.dimensions.longing,
+        anger: entry.dimensions.anger,
+        triggerText: entry.triggerText,
+      };
+    });
+  }, [emotionSnapshot.chartLogs]);
+
+  const moodDistribution = useMemo(() => {
+    const counts: Partial<Record<MayaMoodId, number>> = {};
+    for (const pt of moodChartData) {
+      counts[pt.moodId] = (counts[pt.moodId] || 0) + 1;
+    }
+    const total = Math.max(1, moodChartData.length);
+    return (Object.keys(MAYA_MOODS) as MayaMoodId[])
+      .map((id) => ({
+        meta: MAYA_MOODS[id],
+        count: counts[id] || 0,
+        pct: Math.round(((counts[id] || 0) / total) * 100),
+      }))
+      .filter((item) => item.count > 0)
+      .sort((a, b) => b.count - a.count);
+  }, [moodChartData]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -248,7 +510,11 @@ export function RightVoicePanel({
   return (
     <aside
       className={`bg-[#070D14]/95 border border-cyan-500/20 rounded-xl flex flex-col overflow-hidden ${
-        expanded ? 'fixed inset-4 sm:inset-6 z-40 shadow-2xl' : 'h-full min-h-0'
+        expanded
+          ? 'fixed inset-4 sm:inset-6 z-40 shadow-2xl'
+          : minimized
+            ? 'h-auto shrink-0'
+            : 'h-full min-h-0'
       }`}
       style={
         expanded
@@ -259,12 +525,19 @@ export function RightVoicePanel({
             }
       }
     >
-      {/* Top Panel Bar: CHATS | LOGS | NOTES | TASKS | VOX */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.06] gap-2">
+      {/* Top Panel Bar: CHATS | EMOTION LOG | LOGS | NOTES | TASKS | VOX */}
+      <div
+        onPointerDown={onHeaderPointerDown}
+        className={`flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.06] gap-2 ${
+          onHeaderPointerDown ? 'cursor-grab active:cursor-grabbing select-none' : ''
+        }`}
+      >
         <div className="flex items-center gap-2.5 text-[11px] font-mono overflow-x-auto">
           {(
             [
               { id: 'chats', label: 'CHATS' },
+              { id: 'emotions', label: 'EMOTION LOG' },
+              { id: 'mood-graph', label: 'MOOD GRAPH' },
               { id: 'logs', label: 'LOGS' },
               { id: 'notes', label: 'NOTES' },
               { id: 'tasks', label: 'TASKS' },
@@ -274,14 +547,23 @@ export function RightVoicePanel({
             <button
               key={t.id}
               type="button"
-              onClick={() => setTab(t.id)}
-              className={`pb-0.5 border-b-2 transition-colors tracking-wider whitespace-nowrap shrink-0 ${
+              onClick={() => {
+                setTab(t.id);
+                if (minimized) setWindowState('normal');
+              }}
+              className={`pb-0.5 border-b-2 transition-colors tracking-wider whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
                 tab === t.id
                   ? 'text-cyan-300 border-cyan-400 font-semibold'
                   : 'text-slate-500 border-transparent hover:text-slate-200'
               }`}
             >
-              {t.label}
+              {t.id === 'emotions' && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: emotionSnapshot.currentMood.dotColor }}
+                />
+              )}
+              <span>{t.label}</span>
             </button>
           ))}
         </div>
@@ -290,7 +572,10 @@ export function RightVoicePanel({
           {tab === 'chats' && (
             <button
               type="button"
-              onClick={() => setSearchOpen((s) => !s)}
+              onClick={() => {
+                setSearchOpen((s) => !s);
+                if (minimized) setWindowState('normal');
+              }}
               title="Search Chat History"
               className={`p-1 rounded hover:bg-white/5 ${
                 searchOpen ? 'text-cyan-300' : 'hover:text-white'
@@ -309,7 +594,10 @@ export function RightVoicePanel({
           </button>
           <button
             type="button"
-            onClick={() => setTab('logs')}
+            onClick={() => {
+              setTab('logs');
+              if (minimized) setWindowState('normal');
+            }}
             title="View Activity Logs"
             className="p-1 rounded hover:bg-white/5 hover:text-white"
           >
@@ -323,10 +611,28 @@ export function RightVoicePanel({
           >
             <Terminal className="w-3.5 h-3.5" />
           </button>
+          {isDetached && onDockWindow && (
+            <button
+              type="button"
+              onClick={onDockWindow}
+              title="Dock back into Workspace Grid"
+              className="p-1 rounded text-cyan-300 hover:text-white hover:bg-cyan-500/15"
+            >
+              <Pin className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setExpanded((e) => !e)}
-            title={expanded ? 'Restore Panel' : 'Expand Panel'}
+            onClick={() => setWindowState(minimized ? 'normal' : 'minimized')}
+            title={minimized ? 'Restore Panel' : 'Minimize Panel'}
+            className="p-1 rounded hover:bg-white/5 hover:text-white"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setWindowState(expanded ? 'normal' : 'maximized')}
+            title={expanded ? 'Restore Panel' : 'Maximize Panel'}
             className="p-1 rounded hover:bg-white/5 hover:text-white"
           >
             {expanded ? (
@@ -346,6 +652,8 @@ export function RightVoicePanel({
         </div>
       </div>
 
+      {!minimized && (
+        <>
       {/* Sticky Top AI Voice & Camera Status Strip (kotha bolar somoy AI part upore thakbe) */}
       {tab === 'chats' && showStickyAiTopBar && (
         <div className="px-3.5 py-2 bg-[#0A1522] border-b border-cyan-500/20 flex items-center justify-between gap-2">
@@ -451,6 +759,106 @@ export function RightVoicePanel({
         </div>
       )}
 
+      {/* Active Speaker & Owner Memory Lock Bar */}
+      {tab === 'chats' && activeSpeaker && onChangeActiveSpeaker && (
+        <div className="px-3.5 py-2 border-b border-white/[0.06] bg-[#060C14] flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1 bg-[#0A131E] border border-white/10 rounded-lg p-0.5 text-[10px] font-mono">
+              <button
+                type="button"
+                onClick={() => onChangeActiveSpeaker({ type: 'owner', name: userName })}
+                className={`px-2 py-0.5 rounded flex items-center gap-1 transition-colors ${
+                  activeSpeaker.type === 'owner'
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/35'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                <UserCheck className="w-3 h-3" />
+                <span>{userName}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeActiveSpeaker({
+                    type: 'guest',
+                    name: guestNameDraft.trim() || 'Guest',
+                  })
+                }
+                className={`px-2 py-0.5 rounded flex items-center gap-1 transition-colors ${
+                  activeSpeaker.type === 'guest'
+                    ? 'bg-amber-500/20 text-amber-200 border border-amber-400/35'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                <Users className="w-3 h-3" />
+                <span>Other</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-[10px] font-mono min-w-0">
+              {activeSpeaker.type === 'guest' ? (
+                <>
+                  <input
+                    type="text"
+                    value={guestNameDraft}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setGuestNameDraft(v);
+                      onChangeActiveSpeaker({
+                        type: 'guest',
+                        name: v.trim() || 'Guest',
+                      });
+                    }}
+                    placeholder="Guest name"
+                    className="w-20 bg-[#0A131E] border border-amber-400/30 rounded px-1.5 py-0.5 text-[10px] text-amber-200 focus:outline-none"
+                  />
+                  <span
+                    title="Owner permanent memories are protected while answering this guest"
+                    className="inline-flex items-center gap-1 text-emerald-300/90 whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    <span className="hidden sm:inline">Memory Locked</span>
+                  </span>
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-cyan-300/80 whitespace-nowrap">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>{hasVoicePrint ? 'Voiceprint Ready' : 'Owner Recall Active'}</span>
+                </span>
+              )}
+            </div>
+          </div>
+
+          {hasGuestMessages && (
+            <div className="flex items-center justify-between gap-2 text-[9px] font-mono">
+              <span className="text-slate-500 uppercase">Speaker History:</span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'owner', label: userName },
+                    { id: 'guest', label: 'Others' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setSpeakerFilter(f.id)}
+                    className={`px-1.5 py-0.5 rounded border transition-colors ${
+                      speakerFilter === f.id
+                        ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
+                        : 'bg-transparent border-white/[0.06] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Tab Body */}
       {tab === 'chats' && (
         <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3">
@@ -460,47 +868,71 @@ export function RightVoicePanel({
                 <Bot className="w-5 h-5" />
               </div>
               <div className="font-mono text-xs tracking-[0.18em] text-slate-300 font-semibold">
-                {searchQuery ? 'NO MATCHES' : 'SYSTEM READY'}
+                {searchQuery || speakerFilter !== 'all' ? 'NO MATCHES' : 'SYSTEM READY'}
               </div>
               <p className="mt-2 text-xs text-slate-400 leading-relaxed max-w-[230px]">
                 {searchQuery
                   ? `No messages match "${searchQuery}".`
-                  : `${persona.name} is ready for ${userName}. Speak or type any command.`}
+                  : speakerFilter !== 'all'
+                    ? 'No messages for this speaker filter yet.'
+                    : `${persona.name} is ready for ${userName}. Speak or type any command.`}
               </p>
             </div>
           ) : (
-            filteredMessages.map((msg) => (
+            filteredMessages.map((msg) => {
+              const isGuestTurn = msg.speakerType === 'guest';
+              const speakerBadgeLabel =
+                msg.role === 'user'
+                  ? msg.speakerName || (isGuestTurn ? 'Guest' : userName)
+                  : isGuestTurn
+                    ? `${msg.senderName || persona.name} → ${msg.speakerName || 'Guest'}`
+                    : msg.senderName ||
+                      (msg.role === 'proactive' ? `${persona.name} · Proactive` : persona.name);
+
+              return (
               <div
                 key={msg.id}
                 className={`flex flex-col ${
                   msg.role === 'user' ? 'items-end' : 'items-start'
                 }`}
               >
-                <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500 mb-1">
+                <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-500 mb-1 flex-wrap">
+                  <span className={isGuestTurn ? 'text-amber-300/90' : undefined}>
+                    {speakerBadgeLabel}
+                  </span>
+                  {msg.role === 'user' && (
+                    <span
+                      className={`px-1 py-0 rounded text-[8px] uppercase border ${
+                        isGuestTurn
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-400/30'
+                          : 'bg-cyan-500/10 text-cyan-300/90 border-cyan-400/25'
+                      }`}
+                    >
+                      {isGuestTurn ? 'Guest' : 'Mine'}
+                    </span>
+                  )}
                   <span>
-                    {msg.role === 'user'
-                      ? userName
-                      : msg.senderName ||
-                        (msg.role === 'proactive' ? `${persona.name} · Proactive` : persona.name)}{' '}
                     ·{' '}
                     {new Date(msg.timestamp).toLocaleTimeString([], {
                       hour: '2-digit',
                       minute: '2-digit',
                     })}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy(msg.id, msg.text)}
-                    title="Copy message"
-                    className="text-slate-500 hover:text-cyan-300 transition-colors"
-                  >
-                    {copiedId === msg.id ? (
-                      <Check className="w-3 h-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                  </button>
-                  {msg.role !== 'user' && (
+                  {!msg.isStreaming && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(msg.id, msg.text)}
+                      title="Copy message"
+                      className="text-slate-500 hover:text-cyan-300 transition-colors"
+                    >
+                      {copiedId === msg.id ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
+                  )}
+                  {msg.role !== 'user' && !msg.isStreaming && (
                     <button
                       type="button"
                       onClick={() => onSpeakMessage(msg.text)}
@@ -515,8 +947,12 @@ export function RightVoicePanel({
                 <div
                   className={`max-w-[92%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
                     msg.role === 'user'
-                      ? 'bg-cyan-500/15 border border-cyan-400/25 text-slate-100'
-                      : 'bg-[#0C141F] border border-white/[0.07] text-slate-200'
+                      ? isGuestTurn
+                        ? 'bg-amber-500/15 border border-amber-400/30 text-slate-100'
+                        : 'bg-cyan-500/15 border border-cyan-400/25 text-slate-100'
+                      : isGuestTurn
+                        ? 'bg-[#12131D] border border-amber-400/25 text-slate-200'
+                        : 'bg-[#0C141F] border border-white/[0.07] text-slate-200'
                   }`}
                 >
                   {msg.imagePreview && (
@@ -526,7 +962,15 @@ export function RightVoicePanel({
                       className="w-full rounded-lg mb-2 border border-white/10"
                     />
                   )}
-                  <p className="whitespace-pre-wrap">{msg.text}</p>
+                  <p className="whitespace-pre-wrap">
+                    {msg.text}
+                    {msg.isStreaming && (
+                      <span
+                        aria-hidden="true"
+                        className="inline-block w-1.5 h-3.5 ml-1 align-middle rounded-[1px] bg-cyan-400 animate-pulse"
+                      />
+                    )}
+                  </p>
 
                   {msg.actions && msg.actions.length > 0 && (
                     <div className="mt-2 pt-2 border-t border-white/[0.08] space-y-1.5">
@@ -589,7 +1033,8 @@ export function RightVoicePanel({
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
 
           {(liveInputTranscript || liveOutputTranscript) && (
@@ -603,7 +1048,7 @@ export function RightVoicePanel({
             </div>
           )}
 
-          {isSending && (
+          {isSending && !isLastMessageStreaming && (
             <div className="flex items-center gap-2 text-xs text-cyan-300 px-1">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>{persona.name} is thinking...</span>
@@ -662,6 +1107,14 @@ export function RightVoicePanel({
 
               {jarvisTelemetry ? (
                 <>
+                  {jarvisTelemetry.summary.voiceLabel && (
+                    <div className="flex items-center justify-between gap-2 text-[9px] font-mono text-cyan-300/80 px-0.5">
+                      <span className="truncate">{jarvisTelemetry.summary.voiceLabel}</span>
+                      {jarvisTelemetry.summary.planNotice && (
+                        <span className="text-amber-300/90 shrink-0">Free-tier fallback</span>
+                      )}
+                    </div>
+                  )}
                   <div className="grid grid-cols-3 gap-1.5 text-[10px]">
                     <div className="p-1.5 rounded bg-[#050B12] border border-white/[0.06]">
                       <div className="flex items-center gap-1 text-slate-400">
@@ -919,8 +1372,19 @@ export function RightVoicePanel({
                   className="p-2.5 rounded-lg bg-[#0A121C] border border-white/[0.06] space-y-1.5"
                 >
                   <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
-                    <span className="text-cyan-400 uppercase">
-                      {vh.mode} · {vh.language === 'bn-BD' ? 'BN' : 'EN'}
+                    <span className="text-cyan-400 uppercase flex items-center gap-1.5">
+                      <span>
+                        {vh.mode} · {vh.language === 'bn-BD' ? 'BN' : 'EN'}
+                      </span>
+                      {vh.speakerName && (
+                        <span
+                          className={
+                            vh.speakerType === 'guest' ? 'text-amber-300' : 'text-emerald-300'
+                          }
+                        >
+                          · {vh.speakerName}
+                        </span>
+                      )}
                     </span>
                     <span>
                       {new Date(vh.timestamp).toLocaleTimeString([], {
@@ -941,6 +1405,533 @@ export function RightVoicePanel({
                 </div>
               ))}
             </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'emotions' && (
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+          {/* Maya Current Mood State Card */}
+          <div
+            className={`relative overflow-hidden p-3.5 rounded-xl bg-[#08121D] border ${emotionSnapshot.currentMood.borderClass}`}
+          >
+            <div
+              className={`pointer-events-none absolute inset-0 bg-gradient-to-br ${emotionSnapshot.currentMood.bgGlowClass}`}
+            />
+            <div className="relative space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                    <span>Maya · Real-Time Emotional State</span>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${emotionSnapshot.currentMood.badgeClass}`}
+                    >
+                      {renderMoodIcon(emotionSnapshot.currentMood.id, 'w-3.5 h-3.5')}
+                      <span>{emotionSnapshot.currentMood.label}</span>
+                    </span>
+                    <span className="text-[11px] text-slate-300 font-medium">
+                      {emotionSnapshot.currentMood.banglaLabel}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="text-right shrink-0">
+                  <div className={`text-lg font-mono font-bold leading-none tabular-nums ${emotionSnapshot.currentMood.textClass}`}>
+                    {emotionSnapshot.intensity}%
+                  </div>
+                  <div className="text-[9px] font-mono uppercase text-slate-500 mt-0.5">
+                    {emotionalState ? formatIntensityBandLabel(emotionalState.intensityBand).split(' (')[0] : 'Intensity'}
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-200">
+                {emotionSnapshot.summary}
+              </p>
+
+              {/* Multi-Emotion Blended Layer */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="px-2 py-0.5 rounded-md bg-white/[0.07] border border-white/15 text-slate-100 font-medium">
+                  Primary: {emotionSnapshot.primaryEmotionLabel}
+                </span>
+                {emotionSnapshot.secondaryEmotionLabels.map((sec) => (
+                  <span
+                    key={sec}
+                    className="px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/10 text-slate-300"
+                  >
+                    + {sec}
+                  </span>
+                ))}
+              </div>
+
+              {/* Active Voice Expression & User Empathy Read */}
+              {emotionalState && (
+                <div className="p-2 rounded-lg bg-[#050B12]/70 border border-white/[0.05] text-[10px] text-slate-300 space-y-1">
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span className="text-slate-400">
+                      Voice: <span className="text-cyan-300 capitalize">{emotionalState.voiceExpression.tone}</span> · {emotionalState.voiceExpression.timbre.replace('_', ' ')}
+                    </span>
+                    <span className="text-slate-400 tabular-nums">
+                      Conf {Math.round(emotionalState.confidence * 100)}%
+                    </span>
+                  </div>
+                  {emotionalState.detectedUserEmotions.length > 0 && (
+                    <div className="text-slate-400">
+                      Sensed from you:{' '}
+                      <span className="text-slate-200">
+                        {emotionalState.detectedUserEmotions
+                          .map((c) => EMOTION_CATALOG[c.emotion]?.label || c.emotion)
+                          .join(', ')}
+                      </span>
+                      {emotionalState.userEmotionUncertainty ? ' (checking gently)' : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Intensity Meter */}
+              <div className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ${emotionSnapshot.currentMood.barClass}`}
+                  style={{ width: `${emotionSnapshot.intensity}%` }}
+                />
+              </div>
+
+              {/* 5 Emotional Resonance Bars */}
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                {(
+                  [
+                    {
+                      label: 'Affection',
+                      value: emotionSnapshot.metrics.affection,
+                      bar: 'bg-rose-400',
+                    },
+                    {
+                      label: 'Care',
+                      value: emotionSnapshot.metrics.care,
+                      bar: 'bg-emerald-400',
+                    },
+                    {
+                      label: 'Playfulness',
+                      value: emotionSnapshot.metrics.playfulness,
+                      bar: 'bg-amber-400',
+                    },
+                    {
+                      label: 'Obhiman',
+                      value: emotionSnapshot.metrics.longing,
+                      bar: 'bg-violet-400',
+                    },
+                    {
+                      label: 'Rag / Anger',
+                      value: emotionSnapshot.metrics.anger,
+                      bar: 'bg-red-400',
+                    },
+                  ] as const
+                ).map((m, idx) => (
+                  <div
+                    key={m.label}
+                    className={`p-2 rounded-lg bg-[#050B12]/80 border border-white/[0.05] space-y-1 ${
+                      idx === 4 ? 'col-span-2' : ''
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                      <span className="text-slate-400">{m.label}</span>
+                      <span className="text-slate-200">{m.value}%</span>
+                    </div>
+                    <div className="h-1 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${m.bar}`}
+                        style={{ width: `${m.value}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Mood Shifts Over Time Strip */}
+          <div className="p-3 rounded-xl bg-[#0A121C] border border-white/[0.06] space-y-2">
+            <div className="flex items-center justify-between text-[10px] font-mono">
+              <span className="text-cyan-300 uppercase flex items-center gap-1.5">
+                <TrendingUp className="w-3 h-3" />
+                <span>Mood Trajectory</span>
+              </span>
+              <span className="text-slate-500">
+                {emotionSnapshot.shiftCount} shift{emotionSnapshot.shiftCount === 1 ? '' : 's'} · {emotionSnapshot.totalMayaTurns} turns
+              </span>
+            </div>
+
+            {emotionSnapshot.trajectory.length === 0 ? (
+              <p className="text-[11px] text-slate-500 py-2">
+                Start chatting with Maya to track how her mood shifts over time.
+              </p>
+            ) : (
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {emotionSnapshot.trajectory.map((step, idx) => (
+                  <div key={step.id} className="flex items-center gap-1.5 shrink-0">
+                    <div
+                      title={`${step.mood.label} (${step.mood.banglaLabel}) — ${step.intensity}%`}
+                      className={`px-2 py-1 rounded-lg border text-[10px] font-mono flex items-center gap-1 ${step.mood.badgeClass}`}
+                    >
+                      {renderMoodIcon(step.mood.id, 'w-3 h-3')}
+                      <span>{step.mood.label}</span>
+                    </div>
+                    {idx < emotionSnapshot.trajectory.length - 1 && (
+                      <ArrowRight className="w-3 h-3 text-slate-600 shrink-0" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Chronological Emotional Shift Log */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 px-0.5">
+              <span className="uppercase tracking-wider">Recent Emotional Shifts</span>
+              {emotionSnapshot.lastUpdatedAt && (
+                <span className="text-slate-500">
+                  Updated{' '}
+                  {new Date(emotionSnapshot.lastUpdatedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </div>
+
+            {emotionSnapshot.shifts.length === 0 ? (
+              <div className="p-4 rounded-xl bg-[#0A121C] border border-white/[0.05] text-center space-y-1">
+                <p className="text-xs text-slate-300">No emotional shifts recorded yet</p>
+                <p className="text-[11px] text-slate-500">
+                  Maya&apos;s mood transitions and emotional cues from your conversation will appear here.
+                </p>
+              </div>
+            ) : (
+              emotionSnapshot.shifts.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="p-2.5 rounded-xl bg-[#0A121C] border border-white/[0.07] space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                      {entry.shifted && entry.previousMood ? (
+                        <div className="flex items-center gap-1 text-[10px] font-mono">
+                          <span className={`px-1.5 py-0.5 rounded border opacity-75 ${entry.previousMood.badgeClass}`}>
+                            {entry.previousMood.label}
+                          </span>
+                          <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-semibold ${entry.mood.badgeClass}`}>
+                            {renderMoodIcon(entry.mood.id, 'w-2.5 h-2.5')}
+                            <span>{entry.mood.label}</span>
+                          </span>
+                        </div>
+                      ) : (
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border font-semibold ${entry.mood.badgeClass}`}>
+                          {renderMoodIcon(entry.mood.id, 'w-2.5 h-2.5')}
+                          <span>{entry.mood.label}</span>
+                        </span>
+                      )}
+                      <span className="text-[10px] text-slate-400">
+                        {entry.mood.banglaLabel}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[10px] font-mono text-slate-500 shrink-0">
+                      <span className={entry.mood.textClass}>{entry.intensity}%</span>
+                      <span>
+                        {new Date(entry.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="text-[10px] text-slate-400 font-mono truncate">
+                    Trigger: <span className="text-slate-300">{entry.triggerText}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-200 leading-snug">
+                    &ldquo;{entry.responseSnippet}&rdquo;
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'mood-graph' && (
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+          {/* Header & Graph Mode Toggle */}
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-100">
+                Maya · Mood Pattern Graph
+              </div>
+              <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                {moodChartData.length} logged turns
+                <span aria-hidden="true"> · </span>
+                {emotionSnapshot.shiftCount} shifts
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#050B12] border border-white/10 text-[10px] font-mono shrink-0">
+              <button
+                type="button"
+                onClick={() => setMoodChartMode('signals')}
+                className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                  moodChartMode === 'signals'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Signals
+              </button>
+              <button
+                type="button"
+                onClick={() => setMoodChartMode('intensity')}
+                className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                  moodChartMode === 'intensity'
+                    ? 'bg-cyan-500/20 text-cyan-200'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Intensity
+              </button>
+            </div>
+          </div>
+
+          {moodChartData.length === 0 ? (
+            <div className="p-6 rounded-xl bg-[#0A121C] border border-white/[0.06] text-center space-y-2.5">
+              <p className="text-xs font-medium text-slate-200">
+                No emotion log data to plot yet
+              </p>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Talk with Maya in the Chats tab to automatically track how her affection, care, playfulness, and mood intensity shift over time.
+              </p>
+              <button
+                type="button"
+                onClick={() => setTab('chats')}
+                className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold"
+              >
+                Open Chats
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Recharts Line Graph Card */}
+              <div className="p-3 rounded-xl bg-[#08121D] border border-white/[0.08] space-y-2.5">
+                {moodChartMode === 'signals' ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {SIGNAL_SERIES.map((series) => {
+                      const active = visibleSignals[series.key];
+                      return (
+                        <button
+                          key={series.key}
+                          type="button"
+                          onClick={() =>
+                            setVisibleSignals((prev) => {
+                              const next = { ...prev, [series.key]: !prev[series.key] };
+                              // Keep at least one line visible
+                              if (!Object.values(next).some(Boolean)) return prev;
+                              return next;
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-white/[0.06] border-white/15 text-slate-100'
+                              : 'bg-transparent border-white/[0.05] text-slate-500 hover:text-slate-300'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-0.5 rounded-full shrink-0"
+                            style={{ backgroundColor: active ? series.color : '#475569' }}
+                          />
+                          <span>{series.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                    <span>Emotional intensity curve (dots show detected mood)</span>
+                    <span className="text-cyan-300 tabular-nums">
+                      Latest: {emotionSnapshot.intensity}%
+                    </span>
+                  </div>
+                )}
+
+                <div className="w-full h-[215px] min-w-0">
+                  <ResponsiveContainer width="100%" height={215}>
+                    <LineChart
+                      data={moodChartData}
+                      margin={{ top: 8, right: 10, left: -24, bottom: 2 }}
+                    >
+                      <CartesianGrid
+                        stroke="rgba(148,163,184,0.1)"
+                        strokeDasharray="3 3"
+                        vertical={false}
+                      />
+                      <XAxis
+                        dataKey="timeLabel"
+                        tick={{
+                          fill: '#64748b',
+                          fontSize: 9,
+                          fontFamily: 'JetBrains Mono, monospace',
+                        }}
+                        axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
+                        tickLine={false}
+                        minTickGap={18}
+                      />
+                      <YAxis
+                        domain={[0, 100]}
+                        ticks={[25, 50, 75, 100]}
+                        tick={{
+                          fill: '#64748b',
+                          fontSize: 9,
+                          fontFamily: 'JetBrains Mono, monospace',
+                        }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        content={<MoodGraphTooltip />}
+                        cursor={{ stroke: 'rgba(56,189,248,0.28)', strokeWidth: 1 }}
+                      />
+                      {moodChartMode === 'signals' ? (
+                        SIGNAL_SERIES.map((series) =>
+                          visibleSignals[series.key] ? (
+                            <Line
+                              key={series.key}
+                              type="monotone"
+                              dataKey={series.key}
+                              name={series.label}
+                              stroke={series.color}
+                              strokeWidth={2}
+                              dot={{ r: 2.5, strokeWidth: 0, fill: series.color }}
+                              activeDot={{ r: 4.5, stroke: '#08121D', strokeWidth: 1.5 }}
+                              isAnimationActive={false}
+                            />
+                          ) : null
+                        )
+                      ) : (
+                        <Line
+                          type="monotone"
+                          dataKey="intensity"
+                          name="Mood Intensity"
+                          stroke="#38bdf8"
+                          strokeWidth={2.5}
+                          dot={(dotProps) => {
+                            const { cx, cy, payload } = dotProps as {
+                              cx?: number;
+                              cy?: number;
+                              payload?: MoodChartPoint;
+                            };
+                            if (cx === undefined || cy === undefined || !payload) {
+                              return <g key={`empty-${Math.random()}`} />;
+                            }
+                            return (
+                              <circle
+                                key={`mood-dot-${payload.index}`}
+                                cx={cx}
+                                cy={cy}
+                                r={payload.shifted ? 4.5 : 3.5}
+                                fill={payload.dotColor}
+                                stroke="#08121D"
+                                strokeWidth={1.5}
+                              />
+                            );
+                          }}
+                          activeDot={{ r: 5.5, stroke: '#08121D', strokeWidth: 2 }}
+                          isAnimationActive={false}
+                        />
+                      )}
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+
+                {moodChartData.length === 1 && (
+                  <p className="text-[10px] text-slate-400 text-center">
+                    1 turn logged so far — send another message to see curves connect over time.
+                  </p>
+                )}
+              </div>
+
+              {/* Mood Summary Metrics */}
+              <div className="grid grid-cols-3 gap-2 tabular-nums">
+                <div className="p-2.5 rounded-lg bg-[#0A121C] border border-white/[0.06]">
+                  <div className="text-[10px] font-mono text-slate-500">Current Mood</div>
+                  <div className={`mt-0.5 text-xs font-semibold truncate ${emotionSnapshot.currentMood.textClass}`}>
+                    {emotionSnapshot.currentMood.label}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#0A121C] border border-white/[0.06]">
+                  <div className="text-[10px] font-mono text-slate-500">Avg Intensity</div>
+                  <div className="mt-0.5 text-xs font-mono font-semibold text-slate-100">
+                    {Math.round(
+                      moodChartData.reduce((sum, pt) => sum + pt.intensity, 0) /
+                        moodChartData.length
+                    )}
+                    %
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[#0A121C] border border-white/[0.06]">
+                  <div className="text-[10px] font-mono text-slate-500">Mood Shifts</div>
+                  <div className="mt-0.5 text-xs font-mono font-semibold text-cyan-300">
+                    {emotionSnapshot.shiftCount}
+                  </div>
+                </div>
+              </div>
+
+              {/* Mood Distribution Across Emotion Logs */}
+              <div className="p-3 rounded-xl bg-[#0A121C] border border-white/[0.06] space-y-2.5">
+                <div className="flex items-center justify-between text-[10px] font-mono">
+                  <span className="text-slate-300 uppercase tracking-wider">
+                    Mood Distribution
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTab('emotions')}
+                    className="text-cyan-300 hover:text-cyan-200 whitespace-nowrap"
+                  >
+                    Open Emotion Log
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {moodDistribution.map((item) => (
+                    <div key={item.meta.id} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] tabular-nums">
+                        <span className="text-slate-200 flex items-center gap-1.5">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: item.meta.dotColor }}
+                          />
+                          <span>{item.meta.label}</span>
+                          <span className="text-slate-500 text-[10px]">{item.meta.banglaLabel}</span>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {item.count}× · {item.pct}%
+                        </span>
+                      </div>
+                      <div className="h-1 w-full rounded-full bg-white/[0.06] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${item.pct}%`,
+                            backgroundColor: item.meta.dotColor,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -1173,6 +2164,8 @@ export function RightVoicePanel({
           </div>
         </div>
       </div>
+        </>
+      )}
     </aside>
   );
 }

@@ -4,22 +4,39 @@ import {
   Check,
   Cloud,
   Cpu,
+  Heart,
   Keyboard,
   Lock,
   LogIn,
   LogOut,
+  Mic,
   RotateCcw,
   Shield,
   Sparkles,
+  UserCheck,
+  Volume2,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { BRAND_CONFIG, resolveAppName } from '../config/brand';
+import { DEFAULT_JARVIS_VOICE_ID, DEFAULT_MAYA_VOICE_ID } from '../data/defaults';
 import {
   AvatarThemeId,
   CharacterVisualMode,
+  EmotionEngineSettings,
+  EmojiUsageLevel,
+  MayaVoiceTimbre,
   NovaSettings,
   PttKeyOption,
 } from '../types/stonic';
+import {
+  DEFAULT_EMOTION_ENGINE_SETTINGS,
+  normalizeEmotionEngineSettings,
+} from '../utils/emotionEngine';
+import { downsampleFloat32To16k } from '../utils/audio';
+import {
+  extractVoicePrintFromSamples,
+  mergeVoicePrints,
+} from '../utils/speakerRecognition';
 
 interface SettingsViewProps {
   settings: NovaSettings;
@@ -46,6 +63,8 @@ export function SettingsView({
   const enrollStreamRef = useRef<MediaStream | null>(null);
   const [enrolling, setEnrolling] = useState(false);
   const [enrollStatus, setEnrollStatus] = useState('');
+  const [voiceEnrolling, setVoiceEnrolling] = useState(false);
+  const [voiceEnrollStatus, setVoiceEnrollStatus] = useState('');
   const [pinDraft, setPinDraft] = useState(settings.pinCode);
   const [pinSaved, setPinSaved] = useState(false);
 
@@ -54,6 +73,81 @@ export function SettingsView({
       enrollStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
+
+  const enrollVoicePrint = async () => {
+    if (voiceEnrolling) return;
+    setVoiceEnrollStatus('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVoiceEnrollStatus('Microphone access is not available in this browser.');
+      return;
+    }
+
+    setVoiceEnrolling(true);
+    setVoiceEnrollStatus('Listening for 3.5 seconds... Speak naturally in your own voice.');
+
+    let stream: MediaStream | null = null;
+    let ctx: AudioContext | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      ctx = new AudioContext();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const muteGain = ctx.createGain();
+      muteGain.gain.value = 0;
+      const chunks: Float32Array[] = [];
+
+      source.connect(processor);
+      processor.connect(muteGain);
+      muteGain.connect(ctx.destination);
+
+      processor.onaudioprocess = (ev) => {
+        chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      };
+
+      await new Promise((resolve) => window.setTimeout(resolve, 3500));
+
+      processor.disconnect();
+      source.disconnect();
+      muteGain.disconnect();
+
+      let total = 0;
+      for (const c of chunks) total += c.length;
+      const merged = new Float32Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.length;
+      }
+
+      const samples16k = downsampleFloat32To16k(merged, ctx.sampleRate);
+      const profile = extractVoicePrintFromSamples(samples16k);
+      if (!profile) {
+        setVoiceEnrollStatus('Voice was too quiet. Please speak clearly for 3 seconds and try again.');
+      } else {
+        const mergedProfile = mergeVoicePrints(settings.voicePrint, profile);
+        onUpdateSettings({
+          voicePrint: mergedProfile,
+          autoSpeakerDetection: true,
+        });
+        setVoiceEnrollStatus(
+          `Voiceprint saved (${mergedProfile.pitchHz} Hz · ${mergedProfile.sampleCount} frames). Maya & JARVIS will now recognize you vs other speakers.`
+        );
+      }
+    } catch {
+      setVoiceEnrollStatus('Microphone permission denied or unavailable.');
+    } finally {
+      stream?.getTracks().forEach((t) => t.stop());
+      if (ctx && ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
+      setVoiceEnrolling(false);
+    }
+  };
 
   const startFaceEnrollment = async () => {
     setEnrollStatus('');
@@ -284,18 +378,21 @@ export function SettingsView({
                 <span>AI Visual &amp; Theme</span>
               </div>
               <div className="flex items-center gap-1 bg-[#06090F] border border-white/10 rounded-lg p-0.5 text-[11px] font-mono">
-                {(['new', 'classic'] as CharacterVisualMode[]).map((mode) => (
+                {([
+                  { id: 'new', label: 'Maya' },
+                  { id: 'classic', label: 'JARVIS' },
+                ] as Array<{ id: CharacterVisualMode; label: string }>).map((mode) => (
                   <button
-                    key={mode}
+                    key={mode.id}
                     type="button"
-                    onClick={() => onUpdateSettings({ characterVisualMode: mode })}
-                    className={`px-2 py-0.5 rounded uppercase ${
-                      settings.characterVisualMode === mode
+                    onClick={() => onUpdateSettings({ characterVisualMode: mode.id })}
+                    className={`px-2.5 py-0.5 rounded uppercase ${
+                      settings.characterVisualMode === mode.id
                         ? 'bg-cyan-500/20 text-cyan-200'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    {mode}
+                    {mode.label}
                   </button>
                 ))}
               </div>
@@ -327,6 +424,165 @@ export function SettingsView({
                   <span className="truncate">{th.label}</span>
                 </button>
               ))}
+            </div>
+
+            {/* JARVIS ElevenLabs Voice ID Override */}
+            <div className="pt-2 border-t border-white/[0.06] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="jarvis-voice-id-input"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-200"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>JARVIS ElevenLabs Voice ID</span>
+                </label>
+                <span className="text-[10px] font-mono text-slate-400">
+                  {settings.jarvisVoiceId?.trim() &&
+                  settings.jarvisVoiceId.trim() !== DEFAULT_JARVIS_VOICE_ID
+                    ? 'Custom Override'
+                    : `Default (${DEFAULT_JARVIS_VOICE_ID.slice(0, 6)}…)`}
+                </span>
+              </div>
+              {(() => {
+                const presets = [
+                  { label: 'Jarvis Default', id: DEFAULT_JARVIS_VOICE_ID },
+                  { label: 'Professional (Daniel · British)', id: 'onwK4e9ZLuTAKqWW03F9' },
+                  { label: 'Friendly (Josh · Warm)', id: 'TxGEqnHWrfWFTfGW9XjX' },
+                  { label: 'Deep Tactical (Adam)', id: 'pNInz6obpgDQGcFmaJgB' },
+                  { label: 'Smooth (Callum)', id: 'N2lVS1w4EtoT3dr4eOWO' },
+                  { label: 'Crisp (Arnold)', id: 'VR6AewLTigWG4xSOukaG' },
+                ];
+                const currentVal = (settings.jarvisVoiceId ?? DEFAULT_JARVIS_VOICE_ID).trim();
+                const isPreset = presets.some((p) => p.id === currentVal);
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <select
+                      aria-label="JARVIS Voice Preset"
+                      value={isPreset ? currentVal : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') {
+                          onUpdateSettings({ jarvisVoiceId: e.target.value });
+                        }
+                      }}
+                      className="sm:col-span-5 bg-[#06090F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400/50"
+                    >
+                      {presets.map((p) => (
+                        <option key={p.id} value={p.id} className="bg-[#0B1019] text-slate-100">
+                          {p.label}
+                        </option>
+                      ))}
+                      {!isPreset && (
+                        <option value="__custom__" className="bg-[#0B1019] text-cyan-300">
+                          Custom Voice ID
+                        </option>
+                      )}
+                    </select>
+                    <div className="sm:col-span-7 flex gap-2">
+                      <input
+                        id="jarvis-voice-id-input"
+                        type="text"
+                        value={settings.jarvisVoiceId ?? DEFAULT_JARVIS_VOICE_ID}
+                        onChange={(e) =>
+                          onUpdateSettings({ jarvisVoiceId: e.target.value.replace(/\s+/g, '') })
+                        }
+                        placeholder={DEFAULT_JARVIS_VOICE_ID}
+                        className="flex-1 min-w-0 bg-[#06090F] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSettings({ jarvisVoiceId: DEFAULT_JARVIS_VOICE_ID })}
+                        title={`Reset to default (${DEFAULT_JARVIS_VOICE_ID})`}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[11px] text-slate-300 flex items-center gap-1 shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Default</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Pick a preset voice from the dropdown or enter any ElevenLabs Voice ID manually (default: <span className="font-mono text-slate-400">{DEFAULT_JARVIS_VOICE_ID}</span>).
+              </p>
+            </div>
+
+            {/* Maya Deep Real Voice (ElevenLabs Voice ID) */}
+            <div className="pt-2 border-t border-white/[0.06] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="maya-voice-id-input"
+                  className="flex items-center gap-1.5 text-xs font-medium text-slate-200"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Maya Real Voice (ElevenLabs ID)</span>
+                </label>
+                <span className="text-[10px] font-mono text-slate-400">
+                  {settings.mayaVoiceId?.trim() &&
+                  settings.mayaVoiceId.trim() !== DEFAULT_MAYA_VOICE_ID
+                    ? 'Custom Override'
+                    : 'Sarah · Warm & Deep'}
+                </span>
+              </div>
+              {(() => {
+                const mayaPresets = [
+                  { label: 'Sarah (Warm & Deep · Default)', id: DEFAULT_MAYA_VOICE_ID },
+                  { label: 'Charlotte (Deep & Velvety)', id: 'XB0fDUnXU5powFXDhCwa' },
+                  { label: 'Rachel (Deep & Calm)', id: '21m00Tcm4TlvDq8ikWAM' },
+                  { label: 'Aria (Expressive & Emotional)', id: '9BWtsMINqrJLrRacOk9x' },
+                  { label: 'Matilda (Affectionate & Natural)', id: 'XrExE9yKIg1WjnnlVkGX' },
+                ];
+                const currentMayaVal = (settings.mayaVoiceId ?? DEFAULT_MAYA_VOICE_ID).trim();
+                const isMayaPreset = mayaPresets.some((p) => p.id === currentMayaVal);
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                    <select
+                      aria-label="Maya Voice Preset"
+                      value={isMayaPreset ? currentMayaVal : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') {
+                          onUpdateSettings({ mayaVoiceId: e.target.value });
+                        }
+                      }}
+                      className="sm:col-span-5 bg-[#06090F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-rose-400/50"
+                    >
+                      {mayaPresets.map((p) => (
+                        <option key={p.id} value={p.id} className="bg-[#0B1019] text-slate-100">
+                          {p.label}
+                        </option>
+                      ))}
+                      {!isMayaPreset && (
+                        <option value="__custom__" className="bg-[#0B1019] text-rose-300">
+                          Custom Voice ID
+                        </option>
+                      )}
+                    </select>
+                    <div className="sm:col-span-7 flex gap-2">
+                      <input
+                        id="maya-voice-id-input"
+                        type="text"
+                        value={settings.mayaVoiceId ?? DEFAULT_MAYA_VOICE_ID}
+                        onChange={(e) =>
+                          onUpdateSettings({ mayaVoiceId: e.target.value.replace(/\s+/g, '') })
+                        }
+                        placeholder={DEFAULT_MAYA_VOICE_ID}
+                        className="flex-1 min-w-0 bg-[#06090F] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-rose-400/50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onUpdateSettings({ mayaVoiceId: DEFAULT_MAYA_VOICE_ID })}
+                        title={`Reset to default (${DEFAULT_MAYA_VOICE_ID})`}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-[11px] text-slate-300 flex items-center gap-1 shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Default</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Select Maya&apos;s deep human-like ElevenLabs voice or enter a custom Voice ID (default: <span className="font-mono text-slate-400">{DEFAULT_MAYA_VOICE_ID}</span>).
+              </p>
             </div>
           </div>
 
@@ -534,6 +790,245 @@ export function SettingsView({
           </div>
         </section>
 
+        {/* Emotion & Personality Engine */}
+        {(() => {
+          const emo = normalizeEmotionEngineSettings(settings.emotionEngine);
+          const updateEmotion = (patch: Partial<EmotionEngineSettings>) => {
+            onUpdateSettings({
+              emotionEngine: {
+                ...emo,
+                ...patch,
+              },
+            });
+          };
+          const sliders: Array<{
+            key: keyof Pick<
+              EmotionEngineSettings,
+              | 'emotionIntensityLevel'
+              | 'romanticBehaviorLevel'
+              | 'playfulnessLevel'
+              | 'affectionLevel'
+              | 'humorLevel'
+              | 'empathyLevel'
+            >;
+            label: string;
+            accent: string;
+          }> = [
+            { key: 'emotionIntensityLevel', label: 'Emotion Intensity', accent: 'accent-rose-400' },
+            { key: 'romanticBehaviorLevel', label: 'Romantic Behavior (GF Mode)', accent: 'accent-pink-400' },
+            { key: 'affectionLevel', label: 'Affection Level', accent: 'accent-rose-400' },
+            { key: 'playfulnessLevel', label: 'Playfulness Level', accent: 'accent-amber-400' },
+            { key: 'humorLevel', label: 'Humor Level', accent: 'accent-cyan-400' },
+            { key: 'empathyLevel', label: 'Empathy Level', accent: 'accent-emerald-400' },
+          ];
+          return (
+            <section className="lg:col-span-2 bg-[#0D131F] border border-white/[0.08] rounded-2xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
+                <div className="flex items-center gap-2.5">
+                  <Heart className="w-4 h-4 text-rose-400" />
+                  <div>
+                    <h2 className="font-display font-semibold text-slate-100">
+                      Emotion &amp; Personality Engine
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Tune Maya&apos;s emotional depth, deep human voice delivery, romantic warmth, and consented memory behavior
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ emotionEngine: DEFAULT_EMOTION_ENGINE_SETTINGS })}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-xs text-slate-300 flex items-center gap-1.5 shrink-0"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset Defaults</span>
+                </button>
+              </div>
+
+              {/* Core Engine & Mode Switches */}
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#06090F] border border-white/[0.06] cursor-pointer text-xs">
+                  <div>
+                    <div className="font-medium text-slate-200">Emotion Engine</div>
+                    <div className="text-[11px] text-slate-500">Multi-emotion &amp; mood intelligence</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Emotion Engine"
+                    checked={emo.enabled}
+                    onChange={(e) => updateEmotion({ enabled: e.target.checked })}
+                    className="w-4 h-4 accent-rose-500"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#06090F] border border-white/[0.06] text-xs">
+                  <div>
+                    <div className="font-medium text-slate-200">Persona Mode</div>
+                    <div className="text-[11px] text-slate-500">GF Mode or JARVIS</div>
+                  </div>
+                  <div className="flex gap-1 bg-white/[0.04] p-0.5 rounded-lg border border-white/10">
+                    {(
+                      [
+                        { id: 'new', label: 'GF' },
+                        { id: 'classic', label: 'JARVIS' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ characterVisualMode: m.id })}
+                        className={`px-2 py-1 rounded text-[11px] font-medium transition-colors ${
+                          settings.characterVisualMode === m.id
+                            ? 'bg-rose-500/20 text-rose-200'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#06090F] border border-white/[0.06] cursor-pointer text-xs">
+                  <div>
+                    <div className="font-medium text-slate-200">Voice Emotion</div>
+                    <div className="text-[11px] text-slate-500">Emotional prosody &amp; pacing</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Voice Emotion"
+                    checked={emo.voiceEmotionEnabled}
+                    onChange={(e) => updateEmotion({ voiceEmotionEnabled: e.target.checked })}
+                    className="w-4 h-4 accent-rose-500"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#06090F] border border-white/[0.06] cursor-pointer text-xs">
+                  <div>
+                    <div className="font-medium text-slate-200">Mood Adaptation</div>
+                    <div className="text-[11px] text-slate-500">Natural dynamic mood shifts</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Mood Adaptation"
+                    checked={emo.moodAdaptationEnabled}
+                    onChange={(e) => updateEmotion({ moodAdaptationEnabled: e.target.checked })}
+                    className="w-4 h-4 accent-cyan-500"
+                  />
+                </label>
+              </div>
+
+              {/* Calibration Sliders */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-1">
+                {sliders.map((slider) => (
+                  <div
+                    key={slider.key}
+                    className="p-3 rounded-xl bg-[#06090F] border border-white/[0.06] space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-300 font-medium">{slider.label}</span>
+                      <span className="font-mono text-slate-200 tabular-nums">
+                        {emo[slider.key]}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={slider.label}
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={emo[slider.key]}
+                      onChange={(e) =>
+                        updateEmotion({ [slider.key]: Number(e.target.value) })
+                      }
+                      className={`w-full ${slider.accent}`}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {/* Deep Voice Timbre, Emoji Usage & Emotional Memory Consent */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="p-3 rounded-xl bg-[#06090F] border border-white/[0.06] space-y-2">
+                  <label className="block text-xs font-medium text-slate-200">
+                    Maya Deep Human Voice Timbre
+                  </label>
+                  <select
+                    aria-label="Maya Deep Voice Timbre"
+                    value={emo.voiceTimbre}
+                    onChange={(e) =>
+                      updateEmotion({ voiceTimbre: e.target.value as MayaVoiceTimbre })
+                    }
+                    className="w-full bg-[#0D131F] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-rose-400/50"
+                  >
+                    <option value="deep_warm">Deep &amp; Warm (Human Female)</option>
+                    <option value="velvet_intimate">Deep Velvety Intimate</option>
+                    <option value="soft_natural">Soft Natural Conversational</option>
+                  </select>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#06090F] border border-white/[0.06] space-y-2">
+                  <span className="block text-xs font-medium text-slate-200">Emoji Usage</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(['none', 'subtle', 'expressive'] as EmojiUsageLevel[]).map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => updateEmotion({ emojiUsage: lvl })}
+                        className={`py-1.5 rounded-lg text-[11px] capitalize border transition-colors ${
+                          emo.emojiUsage === lvl
+                            ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200 font-medium'
+                            : 'bg-white/[0.02] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#06090F] border border-white/[0.06] cursor-pointer text-xs">
+                  <div>
+                    <div className="font-medium text-slate-200">Emotional Memory</div>
+                    <div className="text-[11px] text-slate-500">
+                      Remember consented feelings &amp; comforting moments
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Emotional Memory"
+                    checked={emo.emotionalMemoryEnabled}
+                    onChange={(e) =>
+                      updateEmotion({ emotionalMemoryEnabled: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-emerald-500"
+                  />
+                </label>
+              </div>
+
+              {/* Personality Customization */}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="maya-personality-custom-input"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Personality Customization Notes
+                </label>
+                <textarea
+                  id="maya-personality-custom-input"
+                  rows={2}
+                  value={emo.personalityCustomization}
+                  onChange={(e) =>
+                    updateEmotion({ personalityCustomization: e.target.value })
+                  }
+                  placeholder="Optional custom nuances (e.g., extra shy when praised, playful late-night banter, speaks softly when I'm tired)..."
+                  className="w-full bg-[#06090F] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-rose-400/50 resize-none"
+                />
+              </div>
+            </section>
+          );
+        })()}
+
         {/* Face Lock & Local Security */}
         <section className="bg-[#0D131F] border border-white/[0.08] rounded-2xl p-6 space-y-5">
           <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
@@ -623,6 +1118,76 @@ export function SettingsView({
             )}
 
             {enrollStatus && <p className="text-xs text-sky-300">{enrollStatus}</p>}
+          </div>
+
+          {/* Owner Voiceprint & Multi-Speaker Recognition */}
+          <div className="p-4 rounded-xl bg-[#06090F] border border-cyan-500/20 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <UserCheck className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-200 truncate">
+                    {settings.voicePrint
+                      ? `Owner Voiceprint Active (${settings.voicePrint.pitchHz} Hz)`
+                      : 'Owner Voiceprint Recognition'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Detects when you vs someone else speaks and protects your memories
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={voiceEnrolling}
+                onClick={enrollVoicePrint}
+                className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span>
+                  {voiceEnrolling
+                    ? 'Listening...'
+                    : settings.voicePrint
+                      ? 'Calibrate Voice'
+                      : 'Enroll My Voice'}
+                </span>
+              </button>
+            </div>
+
+            <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer text-xs">
+              <span className="text-slate-300">Auto-detect Owner vs Other Speaker (Voice + Text)</span>
+              <input
+                type="checkbox"
+                checked={settings.autoSpeakerDetection !== false}
+                onChange={(e) => onUpdateSettings({ autoSpeakerDetection: e.target.checked })}
+                className="w-4 h-4 accent-cyan-500"
+              />
+            </label>
+
+            {settings.voicePrint && (
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                <span>
+                  Trained on {settings.voicePrint.sampleCount} vocal frames · Updated{' '}
+                  {new Date(settings.voicePrint.enrolledAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ voicePrint: null });
+                    setVoiceEnrollStatus('Voiceprint cleared.');
+                  }}
+                  className="text-rose-400 hover:text-rose-300"
+                >
+                  Remove
+                </button>
+              </div>
+            )}
+
+            {voiceEnrollStatus && (
+              <p className="text-xs text-cyan-300 leading-relaxed">{voiceEnrollStatus}</p>
+            )}
           </div>
 
           <div>

@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useEffect, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import {
   ArrowUpRight,
   Brain,
@@ -8,11 +8,15 @@ import {
   Compass,
   Eye,
   Globe,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Pin,
   Play,
   Radio,
   RefreshCw,
 } from 'lucide-react';
-import { DailyPick, WorldHeadline } from '../types/stonic';
+import { DailyPick, WindowState, WorldHeadline } from '../types/stonic';
 import { DottedGlobe } from './DottedGlobe';
 
 interface YourWorldPanelProps {
@@ -24,6 +28,11 @@ interface YourWorldPanelProps {
   autoLearnFromWorld: boolean;
   cameraAwareness: boolean;
   cameraVideoRef: RefObject<HTMLVideoElement | null>;
+  windowState?: WindowState;
+  onWindowStateChange?: (next: WindowState) => void;
+  isDetached?: boolean;
+  onDockWindow?: () => void;
+  onHeaderPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onToggleCamera: () => void;
   onObserveCamera: () => void;
   onToggleAutoLearn: () => void;
@@ -43,6 +52,11 @@ export function YourWorldPanel({
   autoLearnFromWorld,
   cameraAwareness,
   cameraVideoRef,
+  windowState,
+  onWindowStateChange,
+  isDetached = false,
+  onDockWindow,
+  onHeaderPointerDown,
   onToggleCamera,
   onObserveCamera,
   onToggleAutoLearn,
@@ -55,6 +69,15 @@ export function YourWorldPanel({
   const [now, setNow] = useState(() => new Date());
   const [categoryFilter, setCategoryFilter] = useState<'All' | WorldHeadline['category']>('All');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [internalWindowState, setInternalWindowState] = useState<WindowState>('normal');
+
+  const currentWindowState = windowState ?? internalWindowState;
+  const setWindowState = (next: WindowState) => {
+    if (onWindowStateChange) onWindowStateChange(next);
+    else setInternalWindowState(next);
+  };
+  const expanded = currentWindowState === 'maximized';
+  const minimized = currentWindowState === 'minimized';
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(new Date()), 30000);
@@ -76,11 +99,21 @@ export function YourWorldPanel({
 
   return (
     <section
-      className="bg-[#070D14]/95 border border-cyan-500/20 rounded-xl p-3 flex flex-col gap-2.5 h-full min-h-0 overflow-y-auto"
-      style={{
-        clipPath:
-          'polygon(12px 0, calc(100% - 12px) 0, 100% 12px, 100% calc(100% - 12px), calc(100% - 12px) 100%, 12px 100%, 0 calc(100% - 12px), 0 12px)',
-      }}
+      className={`bg-[#070D14]/95 border border-cyan-500/20 rounded-xl p-3 flex flex-col gap-2.5 transition-all ${
+        expanded
+          ? 'fixed inset-4 sm:inset-6 z-40 shadow-2xl overflow-y-auto'
+          : minimized
+            ? 'shrink-0 overflow-hidden'
+            : 'h-full min-h-0 overflow-y-auto'
+      }`}
+      style={
+        expanded || minimized
+          ? undefined
+          : {
+              clipPath:
+                'polygon(12px 0, calc(100% - 12px) 0, 100% 12px, 100% calc(100% - 12px), calc(100% - 12px) 100%, 12px 100%, 0 calc(100% - 12px), 0 12px)',
+            }
+      }
     >
       {/* Live Webcam Feed Positioned Top Above YOUR WORLD */}
       {cameraAwareness && (
@@ -120,7 +153,12 @@ export function YourWorldPanel({
 
       {/* Top Header + Dotted Globe */}
       <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[11px] font-mono">
+        <div
+          onPointerDown={onHeaderPointerDown}
+          className={`flex items-center justify-between text-[11px] font-mono ${
+            onHeaderPointerDown ? 'cursor-grab active:cursor-grabbing select-none' : ''
+          }`}
+        >
           <div className="flex items-center gap-1.5 text-cyan-300 tracking-wider font-semibold">
             <span>YOUR WORLD</span>
           </div>
@@ -152,17 +190,49 @@ export function YourWorldPanel({
             >
               <Compass className="w-3.5 h-3.5" />
             </button>
+            {isDetached && onDockWindow && (
+              <button
+                type="button"
+                onClick={onDockWindow}
+                title="Dock back into Workspace Grid"
+                className="p-1 rounded text-cyan-300 hover:text-white hover:bg-cyan-500/15"
+              >
+                <Pin className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setWindowState(minimized ? 'normal' : 'minimized')}
+              title={minimized ? 'Restore Your World' : 'Minimize Your World'}
+              className="p-1 rounded hover:bg-white/5 hover:text-white"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setWindowState(expanded ? 'normal' : 'maximized')}
+              title={expanded ? 'Restore Panel' : 'Maximize Your World'}
+              className="p-1 rounded hover:bg-white/5 hover:text-white"
+            >
+              {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
           </div>
         </div>
 
-        <DottedGlobe />
+        {!minimized && (
+          <>
+            <DottedGlobe />
 
-        <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 tabular-nums">
-          <span>{formattedDate}</span>
-          <span>{localTimeStr} · UTC {utcTimeStr}</span>
-        </div>
+            <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 tabular-nums">
+              <span>{formattedDate}</span>
+              <span>{localTimeStr} · UTC {utcTimeStr}</span>
+            </div>
+          </>
+        )}
       </div>
 
+      {!minimized && (
+      <>
       {/* Three things for you today (primary above-the-fold list like Screenshot 1) */}
       <div className="space-y-2">
         <div>
@@ -345,6 +415,8 @@ export function YourWorldPanel({
         </span>
         <Play className="w-3 h-3 text-cyan-400 shrink-0" />
       </button>
+      </>
+      )}
     </section>
   );
 }

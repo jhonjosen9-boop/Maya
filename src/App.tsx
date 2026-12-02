@@ -5,6 +5,8 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react';
 import {
   AlertOctagon,
@@ -13,7 +15,10 @@ import {
   Compass,
   CreditCard,
   HelpCircle,
+  Maximize2,
   MessageSquare,
+  Minimize2,
+  Minus,
   ShieldAlert,
   X,
 } from 'lucide-react';
@@ -21,6 +26,8 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   DEFAULT_APPS,
   DEFAULT_FILES,
+  DEFAULT_JARVIS_VOICE_ID,
+  DEFAULT_MAYA_VOICE_ID,
   DEFAULT_MEMORIES,
   DEFAULT_PERSONAS,
   DEFAULT_SETTINGS,
@@ -46,7 +53,12 @@ import {
   ConnectedDeviceInfo,
   DailyPick,
   DevicePlatform,
+  EmotionEngineSettings,
+  EmotionalMemoryItem,
+  EmotionalMemoryKind,
+  EmotionalState,
   ExecutedAction,
+  FloatingWindowRect,
   GroundingSource,
   JarvisTtsTelemetryEvent,
   JarvisTtsTelemetrySnapshot,
@@ -59,6 +71,8 @@ import {
   PersonaProfile,
   QuickMessageDraft,
   SmartHomeEntity,
+  SnapGuideState,
+  SpeakerType,
   StudioTab,
   SubAgentTask,
   SystemLogEntry,
@@ -66,10 +80,21 @@ import {
   VisualDiagram,
   VoiceCommandEntry,
   VoiceName,
+  VoicePrintProfile,
+  WindowState,
   WorkspaceApp,
+  WorkspaceLayoutState,
+  WorkspaceWindowId,
   WorldHeadline,
   YouTubeVideoItem,
 } from './types/stonic';
+import {
+  computeVoiceExpression,
+  createInitialEmotionalState,
+  DEFAULT_EMOTION_ENGINE_SETTINGS,
+  evaluateEmotionalTurn,
+  normalizeEmotionEngineSettings,
+} from './utils/emotionEngine';
 import {
   computeRmsLevel,
   createVoiceInputFilterChain,
@@ -78,10 +103,18 @@ import {
   floatTo16BitPcmBase64,
   getSharedTtsAmplitude,
   PcmPlaybackQueue,
+  playLanguageSwitchPing,
   playWavBase64,
+  resolveSpokenLanguage,
   stopSharedTtsPlayback,
   unlockAudioPlayback,
+  type SpokenLanguage,
 } from './utils/audio';
+import {
+  detectSpeakerFromText,
+  extractVoicePrintFromSamples,
+  matchVoicePrint,
+} from './utils/speakerRecognition';
 import { LiveSystemStats, readLiveSystemStats } from './utils/systemStats';
 import { TopTitleBar, type HeaderModalId } from './components/TopTitleBar';
 import { YourWorldPanel } from './components/YourWorldPanel';
@@ -89,7 +122,7 @@ import { CircuitMenu } from './components/CircuitMenu';
 import { EtherealCompanion } from './components/EtherealCompanion';
 import { VisualHub } from './components/VisualHub';
 import { SubAgentsPanel } from './components/SubAgentsPanel';
-import { RightVoicePanel } from './components/RightVoicePanel';
+import { RightVoicePanel, type RightPanelTab } from './components/RightVoicePanel';
 import { NotchBar } from './components/NotchBar';
 import { FaceLockOverlay } from './components/FaceLockOverlay';
 import { SplashScreen } from './components/SplashScreen';
@@ -102,13 +135,32 @@ import { NovaBrowser } from './components/NovaBrowser';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { TopPinnedAiOrb } from './components/TopPinnedAiOrb';
 import { StudioModal } from './components/studio/StudioModal';
+import { MagneticGridOverlay } from './components/MagneticGridOverlay';
+import { FloatingEdgeHandles, ResizeEdgeHandle } from './components/ResizeEdgeHandle';
+import {
+  DEFAULT_WORKSPACE_LAYOUT,
+  MAGNETIC_GRID_SIZE,
+  WORKSPACE_EDGE_INSET,
+  WORKSPACE_TOP_INSET,
+  computeMagneticDragRect,
+  computeMagneticResizeRect,
+  getNextZIndex,
+  loadWorkspaceLayout,
+  saveWorkspaceLayout,
+  snapDockedPctToGrid,
+  type ResizeDirection,
+} from './utils/workspaceLayout';
 import {
   auth,
   ensureUserProfileDoc,
   flushMemorySyncBatch,
+  getFirestoreQuotaNotice,
   getKnownRemoteMemoryIds,
+  isFirestoreQuotaError,
+  isFirestoreWritePaused,
   loadChatsFromFirestore,
   loadMemoriesFromFirestore,
+  onFirestoreWriteQuotaExceeded,
   queueMemoryDelete,
   queueMemoryUpsert,
   queueMemoryUpsertsBatch,
@@ -155,12 +207,12 @@ function resolveCanonicalUrl(target: string, query?: string): string {
   if (lower === 'spotify') return 'https://open.spotify.com';
   if (lower === 'google') {
     return query
-      ? `https://www.google.com/search?q=${encodeURIComponent(query)}`
+      ? `https://www.bing.com/search?q=${encodeURIComponent(query)}`
       : 'https://www.google.com';
   }
   if (/^https?:\/\//i.test(clean)) return clean;
-  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(clean)) return `https://${clean}`;
-  return `https://www.google.com/search?q=${encodeURIComponent(clean)}`;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}([:/].*)?$/i.test(clean)) return `https://${clean}`;
+  return `https://www.bing.com/search?q=${encodeURIComponent(clean)}`;
 }
 
 function detectHardwareVoiceCommand(text: string): HardwareControlAction | null {
@@ -205,20 +257,22 @@ function detectHardwareVoiceCommand(text: string): HardwareControlAction | null 
 function detectPersonaSwitchCommand(text: string): PersonaId | null {
   const t = text.trim().toLowerCase();
   if (!t) return null;
-  if (
-    /\b(jarvis)\b.*\b(mode|switch|on|kore|koro|activate|moto|er\s+moto|change|talk|become|be|voice|personality)\b/i.test(t) ||
-    /\b(switch|change|turn|set)\b.*\b(to\s+)?jarvis\b/i.test(t) ||
-    /^(?:jarvis|jarvis\s+mode)$/i.test(t) ||
-    /জারভিস.*(?:মোড|মতো|সুইচ|অন|হও)/.test(text)
-  ) {
+  const jarvisName = '(?:jarvis|jarves|jarvish|jarviz|জারভিস|জার্ভিস|जार्विस)';
+  const mayaName = '(?:gf|girlfriend|nova|maya|মায়া|মায়া|জিএফ|গার্লফ্রেন্ড|माया)';
+
+  const jarvisSwitchRe = new RegExp(
+    `(?:${jarvisName}.*(?:mode|switch|on|kore|koro|activate|er\\s+moto|change|talk\\s+like|become|personality|e\\s+jao|te\\s+jao|e\\s+aso|te\\s+aso|ke\\s+dao|ke\\s+ano|ke\\s+bolo|er\\s+sathe|bolbe|kotha\\s+bolo|banao|me\\s+aao|मोड|में\\s+आओ|बदलो|मो[ডদ]|সুইচ|অন|হও|যাও|আসো))|(?:(?:switch|change|turn|set|go|talk|back)\\b.*\\b${jarvisName}\\b)|(?:^${jarvisName}(?:\\s+(?:mode|plz|please|on|dao))?$)`,
+    'i'
+  );
+  if (jarvisSwitchRe.test(t) || jarvisSwitchRe.test(text)) {
     return 'jarvis';
   }
-  if (
-    /\b(gf|girlfriend|nova)\b.*\b(mode|switch|on|kore|koro|activate|moto|er\s+moto|change|talk|become|be|voice|personality)\b/i.test(t) ||
-    /\b(switch|change|turn|set)\b.*\b(to\s+)?(gf|girlfriend|nova)\b/i.test(t) ||
-    /^(?:gf|gf\s+mode|girlfriend\s+mode)$/i.test(t) ||
-    /(?:জিএফ|গার্লফ্রেন্ড).*(?:মোড|মতো|সুইচ|অন|হও)/.test(text)
-  ) {
+
+  const mayaSwitchRe = new RegExp(
+    `(?:${mayaName}.*(?:mode|switch|on|kore|koro|activate|er\\s+moto|change|talk\\s+like|become|personality|e\\s+jao|te\\s+jao|e\\s+aso|te\\s+aso|ke\\s+dao|ke\\s+ano|ke\\s+bolo|er\\s+sathe|bolbe|kotha\\s+bolo|banao|me\\s+aao|मोड|में\\s+आओ|बदलो|মোড|সুইচ|অন|হও|যাও|আসো))|(?:(?:switch|change|turn|set|go|talk|back)\\b.*\\b${mayaName}\\b)|(?:^${mayaName}(?:\\s+(?:mode|plz|please|on|dao))?$)`,
+    'i'
+  );
+  if (mayaSwitchRe.test(t) || mayaSwitchRe.test(text)) {
     return 'gf';
   }
   return null;
@@ -227,6 +281,7 @@ function detectPersonaSwitchCommand(text: string): PersonaId | null {
 type DirectBrowserIntent =
   | { kind: 'close' }
   | { kind: 'home' }
+  | { kind: 'control'; action: string; target?: string }
   | { kind: 'youtube'; target: 'youtube'; query?: string }
   | { kind: 'facebook'; target: 'facebook' }
   | { kind: 'whatsapp'; target: 'whatsapp' }
@@ -417,7 +472,60 @@ function detectDirectBrowserIntent(text: string): DirectBrowserIntent | null {
     return { kind: 'web', target: 'google', query };
   }
 
-  // 6. Generic open browser command
+  // 6. Browser playback & navigation control commands (only unambiguous media/browser phrases)
+  if (
+    /\b(pause|stop|hold|thamao|thamaw|bondho)\b.*\b(song|songs|music|track|video|gan|gaan|audio|playback|youtube)\b/i.test(lower) ||
+    /\b(song|songs|music|track|video|gan|gaan|audio|youtube)\b.*\b(pause|stop|thamao|thamaw|bondho)\b/i.test(lower) ||
+    /(?:গান|ভিডিও|মিউজিক).*(?:থামাও|পজ|বন্ধ|অফ)|(?:পজ|থামাও).*(?:গান|ভিডিও)/.test(clean)
+  ) {
+    return { kind: 'control', action: 'pause_media' };
+  }
+  if (
+    /\b(resume|continue|unpause)\b.*\b(song|songs|music|track|video|gan|gaan|audio|playback|youtube)\b/i.test(lower) ||
+    /\b(abaar|abar)\s+(chalao|bajao|play)\b/i.test(lower) ||
+    /(?:গান|ভিডিও).*(?:আবার\s*চালাও|রিজিউম|চালু\s*করো)/.test(clean)
+  ) {
+    return { kind: 'control', action: 'resume_media' };
+  }
+  if (
+    /\b(next|skip)\b.*\b(song|songs|track|music|video|gan|gaan)\b/i.test(lower) ||
+    /\b(porer|next)\s+(gan|gaan|song|video|track)\b/i.test(lower) ||
+    /(?:পরের\s*(?:গান|ভিডিও)|নেক্সট\s*(?:গান|সঙ|ভিডিও))/.test(clean)
+  ) {
+    return { kind: 'control', action: 'next_track' };
+  }
+  if (
+    /\b(prev|previous|ager)\b.*\b(song|songs|track|music|video|gan|gaan)\b/i.test(lower) ||
+    /(?:আগের\s*(?:গান|ভিডিও))/.test(clean)
+  ) {
+    return { kind: 'control', action: 'previous_track' };
+  }
+  if (/\b(skip\s+ad|skip\s+ads|ad\s+skip)\b/i.test(lower) || /অ্যাড\s*স্কিপ/.test(clean)) {
+    return { kind: 'control', action: 'skip_ad' };
+  }
+  if (/\b(unmute)\b.*\b(browser|audio|sound|video|song|music|youtube)\b/i.test(lower)) {
+    return { kind: 'control', action: 'unmute_media' };
+  }
+  if (/\b(mute)\b.*\b(browser|audio|sound|video|song|music|youtube)\b/i.test(lower)) {
+    return { kind: 'control', action: 'mute_media' };
+  }
+  if (/\b(scroll\s+down|page\s+down|niche\s+namo|niche\s+jao)\b/i.test(lower) || /নিচে\s*(?:নামো|যাও|স্ক্রল)/.test(clean)) {
+    return { kind: 'control', action: 'scroll_down' };
+  }
+  if (/\b(scroll\s+up|page\s+up|upore\s+utho|upore\s+jao)\b/i.test(lower) || /উপরে\s*(?:উঠো|যাও|স্ক্রল)/.test(clean)) {
+    return { kind: 'control', action: 'scroll_up' };
+  }
+  if (/\b(go\s+back|browser\s+back|pichone\s+jao|back\s+jao)\b/i.test(lower) || /পেছনে\s*যাও|ব্যাক\s*করো/.test(clean)) {
+    return { kind: 'control', action: 'back' };
+  }
+  if (/\b(go\s+forward|browser\s+forward|samne\s+jao)\b/i.test(lower)) {
+    return { kind: 'control', action: 'forward' };
+  }
+  if (/\b(reload|refresh)\b.*\b(page|browser|tab|site)\b/i.test(lower) || /(?:পেজ|ব্রাউজার).*(?:রিলোড|রিফ্রেশ)/.test(clean)) {
+    return { kind: 'control', action: 'reload' };
+  }
+
+  // 7. Generic open browser command
   if (
     (/\b(browser)\b|ব্রাউজার/i.test(clean)) &&
     /\b(open|kholo|khulo|chalu|show|start|dekhaw|dekhao)\b|খোলো|দেখাও|চালু/i.test(clean)
@@ -428,7 +536,23 @@ function detectDirectBrowserIntent(text: string): DirectBrowserIntent | null {
   return null;
 }
 
+function normalizeLiveTranscript(raw: string): string {
+  return raw
+    .replace(/\s+(['’](?:m|s|re|ve|ll|d|t)\b)/gi, '$1')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const INITIAL_BROWSER_TABS: BrowserTab[] = [
+  {
+    id: 'tab-home',
+    title: 'New Tab',
+    url: 'nova://home',
+    siteMode: 'home',
+    history: ['nova://home'],
+    historyIndex: 0,
+  },
   {
     id: 'tab-yt',
     title: 'YouTube',
@@ -500,6 +624,17 @@ export default function App() {
       ...raw,
       characterVisualMode: raw.characterVisualMode === 'classic' ? 'classic' : 'new',
       chatModelTier: raw.chatModelTier || 'fast',
+      jarvisVoiceId:
+        raw.jarvisVoiceId &&
+        raw.jarvisVoiceId.trim() &&
+        raw.jarvisVoiceId.trim() !== 'wbOlq3nIga8HKqcDhASI'
+          ? raw.jarvisVoiceId.trim()
+          : DEFAULT_JARVIS_VOICE_ID,
+      mayaVoiceId:
+        raw.mayaVoiceId && raw.mayaVoiceId.trim()
+          ? raw.mayaVoiceId.trim()
+          : DEFAULT_MAYA_VOICE_ID,
+      emotionEngine: normalizeEmotionEngineSettings(raw.emotionEngine),
     };
     if (typeof window !== 'undefined' && !window.localStorage.getItem('nova_v41_migrated')) {
       window.localStorage.setItem('nova_v41_migrated', '1');
@@ -550,6 +685,45 @@ export default function App() {
   const [voiceHistory, setVoiceHistory] = useState<VoiceCommandEntry[]>(() =>
     dedupeById(loadMigratedStorage('voice_history', []))
   );
+  const [emotionalMemories, setEmotionalMemories] = useState<EmotionalMemoryItem[]>(() =>
+    dedupeById(loadMigratedStorage<EmotionalMemoryItem[]>('emotional_memories', []))
+  );
+  const [emotionalState, setEmotionalState] = useState<EmotionalState>(() => {
+    const engineSettings = normalizeEmotionEngineSettings(settings.emotionEngine);
+    const saved = loadMigratedStorage<Partial<EmotionalState> | null>('maya_emotional_state', null);
+    const base = createInitialEmotionalState(engineSettings);
+    if (!saved || typeof saved !== 'object' || !saved.currentMood) {
+      return base;
+    }
+    const mergedMood = saved.currentMood || base.currentMood;
+    const mergedPrimary = saved.primaryEmotion || base.primaryEmotion;
+    const mergedSecondary = Array.isArray(saved.secondaryEmotions)
+      ? saved.secondaryEmotions
+      : base.secondaryEmotions;
+    const mergedIntensity =
+      typeof saved.intensity === 'number' ? saved.intensity : base.intensity;
+    return {
+      ...base,
+      ...saved,
+      currentMood: mergedMood,
+      primaryEmotion: mergedPrimary,
+      secondaryEmotions: mergedSecondary,
+      intensity: mergedIntensity,
+      voiceExpression: computeVoiceExpression({
+        mood: mergedMood,
+        primaryEmotion: mergedPrimary,
+        secondaryEmotions: mergedSecondary,
+        intensity: mergedIntensity,
+        settings: engineSettings,
+      }),
+    };
+  });
+  const emotionalStateRef = useRef<EmotionalState>(emotionalState);
+  emotionalStateRef.current = emotionalState;
+  const emotionSettingsRef = useRef<EmotionEngineSettings>(
+    normalizeEmotionEngineSettings(settings.emotionEngine)
+  );
+  emotionSettingsRef.current = normalizeEmotionEngineSettings(settings.emotionEngine);
 
   const [showSplash, setShowSplash] = useState<boolean>(() => {
     if (typeof window !== 'undefined' && window.location.pathname === '/mobile') return false;
@@ -607,10 +781,13 @@ export default function App() {
   // Nova Personal Browser (hidden until invoked) + Hardware Mute State
   const [browserOpen, setBrowserOpen] = useState<boolean>(false);
   const [browserTabs, setBrowserTabs] = useState<BrowserTab[]>(INITIAL_BROWSER_TABS);
-  const [activeBrowserTabId, setActiveBrowserTabId] = useState<string>('tab-yt');
-  const [browserCmdTrigger, setBrowserCmdTrigger] = useState<{ action: string; ts: number } | null>(
-    null
-  );
+  const [activeBrowserTabId, setActiveBrowserTabId] = useState<string>('tab-home');
+  const [browserCmdTrigger, setBrowserCmdTrigger] = useState<{
+    action: string;
+    target?: string;
+    text?: string;
+    ts: number;
+  } | null>(null);
   const [micMuted, setMicMuted] = useState(false);
 
   // Refs for hardware streams, WebSocket, and audio loops
@@ -638,6 +815,9 @@ export default function App() {
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsRequestIdRef = useRef(0);
   const activePersonaIdRef = useRef<PersonaId>(activePersonaId);
+  const lastUserUtteranceRef = useRef<string>('');
+  const personaContextFloorRef = useRef<number>(0);
+  const messagesRef = useRef<ChatMessage[]>(messages);
   const speechPulseRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const stopWavCaptureRef = useRef<(() => void) | null>(null);
@@ -645,6 +825,17 @@ export default function App() {
   const continuousFailuresRef = useRef(0);
   const liveInAccRef = useRef<string>('');
   const liveOutAccRef = useRef<string>('');
+  const liveJarvisSessionSeqRef = useRef<number>(0);
+  const liveJarvisFlushedLenRef = useRef<number>(0);
+  const liveJarvisPlayChainRef = useRef<Promise<void>>(Promise.resolve());
+  const liveJarvisPendingSegmentsRef = useRef<number>(0);
+  const liveJarvisAbortControllersRef = useRef<Set<AbortController>>(new Set());
+  const lastSpokenLanguageRef = useRef<SpokenLanguage>(
+    activePersonaId === 'jarvis' ? 'hi' : 'bn'
+  );
+  const shownJarvisPlanNoticeRef = useRef<string | null>(null);
+  const jarvisVoiceIdRef = useRef<string>(settings.jarvisVoiceId || '');
+  const lastLanguagePingAtRef = useRef<number>(0);
   const autoPicksFetchedRef = useRef(false);
   const autoWorldFetchedRef = useRef(false);
   const sendCommandRef = useRef<
@@ -655,23 +846,103 @@ export default function App() {
   );
   const startLiveVoiceRef = useRef<(overridePersonaId?: PersonaId) => Promise<void>>(async () => {});
   const stopLiveVoiceRef = useRef<() => void>(() => {});
+  const chatStreamAbortRef = useRef<AbortController | null>(null);
+  const chatStreamTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      chatStreamAbortRef.current?.abort();
+      if (chatStreamTimerRef.current !== null) {
+        window.clearInterval(chatStreamTimerRef.current);
+        chatStreamTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [studioOpen, setStudioOpen] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('image');
+  const [browserWindowState, setBrowserWindowState] = useState<WindowState>('normal');
+  const [visualHubWindowState, setVisualHubWindowState] = useState<WindowState>('normal');
+  const [chatPanelWindowState, setChatPanelWindowState] = useState<WindowState>('normal');
+  const [chatPanelTab, setChatPanelTab] = useState<RightPanelTab>('chats');
+  const [worldPanelWindowState, setWorldPanelWindowState] = useState<WindowState>('normal');
+  const [tasksPanelWindowState, setTasksPanelWindowState] = useState<WindowState>('normal');
+  const [circuitModalWindowState, setCircuitModalWindowState] = useState<WindowState>('normal');
+  const [studioWindowState, setStudioWindowState] = useState<WindowState>('normal');
+  const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayoutState>(loadWorkspaceLayout);
+  const workspaceLayoutRef = useRef<WorkspaceLayoutState>(workspaceLayout);
+  const [snapGuide, setSnapGuide] = useState<SnapGuideState>({
+    active: false,
+    gridSize: MAGNETIC_GRID_SIZE,
+    verticalLines: [],
+    horizontalLines: [],
+  });
+  const [isDesktopLg, setIsDesktopLg] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024
+  );
+  const [isTabletMd, setIsTabletMd] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768
+  );
+  const mainWorkspaceRef = useRef<HTMLElement | null>(null);
+  const centerColumnRef = useRef<HTMLElement | null>(null);
+  const centerBottomRef = useRef<HTMLDivElement | null>(null);
+  const dockedWorldRef = useRef<HTMLDivElement | null>(null);
+  const dockedChatRef = useRef<HTMLDivElement | null>(null);
+  const dockedVisualRef = useRef<HTMLDivElement | null>(null);
+  const dockedTasksRef = useRef<HTMLDivElement | null>(null);
+  const activeLayoutDragRef = useRef<
+    | {
+        kind: 'docked_resize';
+        target: 'left' | 'right' | 'visual_split' | 'bottom_height';
+        startX: number;
+        startY: number;
+        startPct: number;
+        containerSpanPx: number;
+        originPx: number;
+      }
+    | {
+        kind: 'window_move';
+        id: WorkspaceWindowId;
+        startX: number;
+        startY: number;
+        startRect: { x: number; y: number; width: number; height: number };
+        detachedYet: boolean;
+      }
+    | {
+        kind: 'window_resize';
+        id: WorkspaceWindowId;
+        dir: ResizeDirection;
+        startX: number;
+        startY: number;
+        startRect: { x: number; y: number; width: number; height: number };
+      }
+    | null
+  >(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const [userLatLng, setUserLatLng] = useState<{ latitude: number; longitude: number } | undefined>(
     undefined
   );
   const authUserRef = useRef<User | null>(null);
   const memoriesRef = useRef<MemoryItem[]>(memories);
+  const [activeSpeaker, setActiveSpeaker] = useState<{ type: SpeakerType; name: string }>(() => ({
+    type: 'owner',
+    name: settings.userName || 'Friend',
+  }));
+  const activeSpeakerRef = useRef<{ type: SpeakerType; name: string }>(activeSpeaker);
+  const voicePrintRef = useRef<VoicePrintProfile | null>(settings.voicePrint || null);
+  const autoSpeakerDetectionRef = useRef<boolean>(settings.autoSpeakerDetection !== false);
+  const userNameRef = useRef<string>(settings.userName || 'Friend');
+  const liveVoiceBurstChunksRef = useRef<Float32Array[]>([]);
+  const liveLastVoiceCheckAtRef = useRef<number>(0);
 
   const effectiveAppName = resolveAppName(settings.appName);
 
-  // Effective persona with user's custom AI name applied!
+  // Effective persona: custom AI name applies ONLY to GF Mode so JARVIS never turns into Maya/Nova
   const activePersona = useMemo(() => {
     const base = personas.find((p) => p.id === activePersonaId) || personas[0];
+    if (base.id === 'jarvis') return base;
     const customName = settings.mainAiCustomName.trim();
     return customName ? { ...base, name: customName } : base;
   }, [personas, activePersonaId, settings.mainAiCustomName]);
@@ -685,12 +956,38 @@ export default function App() {
   }, [memories]);
 
   useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(() => {
     activePersonaIdRef.current = activePersonaId;
   }, [activePersonaId]);
 
   useEffect(() => {
     liveConnectedRef.current = liveConnected;
   }, [liveConnected]);
+
+  useEffect(() => {
+    activeSpeakerRef.current = activeSpeaker;
+  }, [activeSpeaker]);
+
+  useEffect(() => {
+    voicePrintRef.current = settings.voicePrint || null;
+  }, [settings.voicePrint]);
+
+  useEffect(() => {
+    autoSpeakerDetectionRef.current = settings.autoSpeakerDetection !== false;
+  }, [settings.autoSpeakerDetection]);
+
+  useEffect(() => {
+    const nextOwnerName = settings.userName || 'Friend';
+    userNameRef.current = nextOwnerName;
+    if (activeSpeakerRef.current.type === 'owner' && activeSpeakerRef.current.name !== nextOwnerName) {
+      const updated = { type: 'owner' as const, name: nextOwnerName };
+      activeSpeakerRef.current = updated;
+      setActiveSpeaker(updated);
+    }
+  }, [settings.userName]);
 
   useEffect(() => {
     document.title = `${effectiveAppName} — ${BRAND_CONFIG.tagline}`;
@@ -710,6 +1007,28 @@ export default function App() {
       ]);
     },
     []
+  );
+
+  const notifyLanguageSwitchIfChanged = useCallback(
+    (nextLang: SpokenLanguage, playPing = true) => {
+      if (lastSpokenLanguageRef.current === nextLang) return;
+      lastSpokenLanguageRef.current = nextLang;
+      const label =
+        nextLang === 'bn'
+          ? 'Bangla (বাংলা)'
+          : nextLang === 'hi'
+            ? 'Hindi (हिन्दी)'
+            : 'English';
+      appendLog('info', 'Language Persona', `Active voice switched to ${label}`);
+      if (playPing && settings.voiceOutputEnabled) {
+        const now = Date.now();
+        if (now - lastLanguagePingAtRef.current >= 320) {
+          lastLanguagePingAtRef.current = now;
+          playLanguageSwitchPing(nextLang);
+        }
+      }
+    },
+    [appendLog, settings.voiceOutputEnabled]
   );
 
   const refreshJarvisTelemetry = useCallback(async () => {
@@ -742,6 +1061,14 @@ export default function App() {
     saveAppStorage('active_persona', activePersonaId);
   }, [activePersonaId]);
   useEffect(() => {
+    const nextVoiceId = settings.jarvisVoiceId || '';
+    if (jarvisVoiceIdRef.current !== nextVoiceId) {
+      shownJarvisPlanNoticeRef.current = null;
+      setErrorBanner((prev) =>
+        prev && prev.includes('ElevenLabs blocked custom voice') ? null : prev
+      );
+    }
+    jarvisVoiceIdRef.current = nextVoiceId;
     saveAppStorage('settings', settings);
   }, [settings]);
   useEffect(() => {
@@ -777,11 +1104,416 @@ export default function App() {
   useEffect(() => {
     saveAppStorage('voice_history', voiceHistory.slice(0, 60));
   }, [voiceHistory]);
+  useEffect(() => {
+    saveAppStorage('emotional_memories', emotionalMemories.slice(0, 120));
+  }, [emotionalMemories]);
+  useEffect(() => {
+    saveAppStorage('maya_emotional_state', emotionalState);
+  }, [emotionalState]);
+  useEffect(() => {
+    const engineSettings = normalizeEmotionEngineSettings(settings.emotionEngine);
+    setEmotionalState((prev) => ({
+      ...prev,
+      voiceExpression: computeVoiceExpression({
+        mood: prev.currentMood,
+        primaryEmotion: prev.primaryEmotion,
+        secondaryEmotions: prev.secondaryEmotions,
+        intensity: prev.intensity,
+        settings: engineSettings,
+      }),
+    }));
+  }, [settings.emotionEngine]);
+  useEffect(() => {
+    workspaceLayoutRef.current = workspaceLayout;
+    saveWorkspaceLayout(workspaceLayout);
+  }, [workspaceLayout]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsDesktopLg(window.innerWidth >= 1024);
+      setIsTabletMd(window.innerWidth >= 768);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const drag = activeLayoutDragRef.current;
+      if (!drag) return;
+      const layout = workspaceLayoutRef.current;
+      const dx = ev.clientX - drag.startX;
+      const dy = ev.clientY - drag.startY;
+      const viewport = { width: window.innerWidth, height: window.innerHeight };
+
+      if (drag.kind === 'docked_resize') {
+        if (drag.target === 'left') {
+          const rawPct = drag.startPct + (dx / Math.max(320, drag.containerSpanPx)) * 100;
+          const snapped = snapDockedPctToGrid(
+            rawPct,
+            drag.containerSpanPx,
+            16,
+            38,
+            layout.magneticSnapEnabled,
+            layout.gridSize
+          );
+          setWorkspaceLayout((prev) => ({ ...prev, leftWidthPct: snapped.pct }));
+          setSnapGuide({
+            active: true,
+            gridSize: layout.gridSize,
+            verticalLines:
+              snapped.snappedPx !== undefined
+                ? [Math.round(drag.originPx + snapped.snappedPx)]
+                : [],
+            horizontalLines: [],
+          });
+        } else if (drag.target === 'right') {
+          const rawPct = drag.startPct - (dx / Math.max(320, drag.containerSpanPx)) * 100;
+          const snapped = snapDockedPctToGrid(
+            rawPct,
+            drag.containerSpanPx,
+            18,
+            44,
+            layout.magneticSnapEnabled,
+            layout.gridSize
+          );
+          setWorkspaceLayout((prev) => ({ ...prev, rightWidthPct: snapped.pct }));
+          const snappedW = (snapped.pct / 100) * drag.containerSpanPx;
+          setSnapGuide({
+            active: true,
+            gridSize: layout.gridSize,
+            verticalLines:
+              snapped.snappedPx !== undefined
+                ? [Math.round(drag.originPx - snappedW)]
+                : [],
+            horizontalLines: [],
+          });
+        } else if (drag.target === 'visual_split') {
+          const rawPct = drag.startPct + (dx / Math.max(280, drag.containerSpanPx)) * 100;
+          const snapped = snapDockedPctToGrid(
+            rawPct,
+            drag.containerSpanPx,
+            25,
+            76,
+            layout.magneticSnapEnabled,
+            layout.gridSize
+          );
+          setWorkspaceLayout((prev) => ({ ...prev, visualSplitPct: snapped.pct }));
+          setSnapGuide({
+            active: true,
+            gridSize: layout.gridSize,
+            verticalLines:
+              snapped.snappedPx !== undefined
+                ? [Math.round(drag.originPx + snapped.snappedPx)]
+                : [],
+            horizontalLines: [],
+          });
+        } else if (drag.target === 'bottom_height') {
+          const rawPct = drag.startPct - (dy / Math.max(300, drag.containerSpanPx)) * 100;
+          const snapped = snapDockedPctToGrid(
+            rawPct,
+            drag.containerSpanPx,
+            32,
+            70,
+            layout.magneticSnapEnabled,
+            layout.gridSize
+          );
+          setWorkspaceLayout((prev) => ({ ...prev, bottomRowHeightPct: snapped.pct }));
+          const snappedH = (snapped.pct / 100) * drag.containerSpanPx;
+          setSnapGuide({
+            active: true,
+            gridSize: layout.gridSize,
+            verticalLines: [],
+            horizontalLines:
+              snapped.snappedPx !== undefined
+                ? [Math.round(drag.originPx - snappedH)]
+                : [],
+          });
+        }
+        return;
+      }
+
+      if (drag.kind === 'window_move') {
+        if (!drag.detachedYet) {
+          if (Math.hypot(dx, dy) < 8) return;
+          drag.detachedYet = true;
+        }
+        const siblings = Object.entries(layout.detached)
+          .filter(([k, r]) => k !== drag.id && Boolean(r))
+          .map(([, r]) => r as FloatingWindowRect);
+        const res = computeMagneticDragRect(
+          {
+            x: drag.startRect.x + dx,
+            y: drag.startRect.y + dy,
+            width: drag.startRect.width,
+            height: drag.startRect.height,
+          },
+          viewport,
+          siblings,
+          layout.magneticSnapEnabled,
+          layout.gridSize
+        );
+        setWorkspaceLayout((prev) => ({
+          ...prev,
+          detached: {
+            ...prev.detached,
+            [drag.id]: {
+              ...res.rect,
+              zIndex: prev.detached[drag.id]?.zIndex ?? getNextZIndex(prev.detached),
+            },
+          },
+        }));
+        setSnapGuide({
+          active: true,
+          gridSize: layout.gridSize,
+          verticalLines: res.verticalLines,
+          horizontalLines: res.horizontalLines,
+          previewRect: res.rect,
+          snapLabel: res.snapLabel,
+        });
+        return;
+      }
+
+      if (drag.kind === 'window_resize') {
+        const res = computeMagneticResizeRect(
+          drag.startRect,
+          drag.dir,
+          dx,
+          dy,
+          viewport,
+          layout.magneticSnapEnabled,
+          layout.gridSize,
+          { width: 260, height: 180 }
+        );
+        setWorkspaceLayout((prev) => ({
+          ...prev,
+          detached: {
+            ...prev.detached,
+            [drag.id]: {
+              ...res.rect,
+              zIndex: prev.detached[drag.id]?.zIndex ?? getNextZIndex(prev.detached),
+            },
+          },
+        }));
+        setSnapGuide({
+          active: true,
+          gridSize: layout.gridSize,
+          verticalLines: res.verticalLines,
+          horizontalLines: res.horizontalLines,
+          previewRect: res.rect,
+          snapLabel: res.snapLabel,
+        });
+      }
+    };
+
+    const onUp = () => {
+      if (activeLayoutDragRef.current) {
+        activeLayoutDragRef.current = null;
+        setSnapGuide((prev) =>
+          prev.active ? { ...prev, active: false, verticalLines: [], horizontalLines: [], previewRect: undefined } : prev
+        );
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, []);
+
+  const dockWindow = useCallback((id: WorkspaceWindowId) => {
+    setWorkspaceLayout((prev) => {
+      if (!prev.detached[id]) return prev;
+      const nextDetached = { ...prev.detached };
+      delete nextDetached[id];
+      return { ...prev, detached: nextDetached };
+    });
+  }, []);
+
+  const bringWindowToFront = useCallback((id: WorkspaceWindowId) => {
+    setWorkspaceLayout((prev) => {
+      const existing = prev.detached[id];
+      if (!existing) return prev;
+      const topZ = getNextZIndex(prev.detached);
+      if (existing.zIndex >= topZ - 1) return prev;
+      return {
+        ...prev,
+        detached: {
+          ...prev.detached,
+          [id]: { ...existing, zIndex: topZ },
+        },
+      };
+    });
+  }, []);
+
+  const startDockedResize = useCallback(
+    (
+      target: 'left' | 'right' | 'visual_split' | 'bottom_height',
+      e: ReactPointerEvent<HTMLDivElement>
+    ) => {
+      if (!isDesktopLg && (target === 'left' || target === 'right')) return;
+      if (!isTabletMd && (target === 'visual_split' || target === 'bottom_height')) return;
+      const layout = workspaceLayoutRef.current;
+      if (target === 'left' || target === 'right') {
+        const rect = mainWorkspaceRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        activeLayoutDragRef.current = {
+          kind: 'docked_resize',
+          target,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPct: target === 'left' ? layout.leftWidthPct : layout.rightWidthPct,
+          containerSpanPx: rect.width,
+          originPx: target === 'left' ? rect.left : rect.right,
+        };
+      } else if (target === 'visual_split') {
+        const rect = centerBottomRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        activeLayoutDragRef.current = {
+          kind: 'docked_resize',
+          target,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPct: layout.visualSplitPct,
+          containerSpanPx: rect.width,
+          originPx: rect.left,
+        };
+      } else {
+        const rect = centerColumnRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        activeLayoutDragRef.current = {
+          kind: 'docked_resize',
+          target,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPct: layout.bottomRowHeightPct,
+          containerSpanPx: rect.height,
+          originPx: rect.bottom,
+        };
+      }
+    },
+    [isDesktopLg, isTabletMd]
+  );
+
+  const startPanelHeaderPointerDown = useCallback(
+    (id: WorkspaceWindowId, e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement).closest('button, input, textarea, select, a, [data-no-drag="true"]')) {
+        return;
+      }
+      if (!isDesktopLg) return;
+      const layout = workspaceLayoutRef.current;
+      const existing = layout.detached[id];
+      if (existing) {
+        bringWindowToFront(id);
+        activeLayoutDragRef.current = {
+          kind: 'window_move',
+          id,
+          startX: e.clientX,
+          startY: e.clientY,
+          startRect: {
+            x: existing.x,
+            y: existing.y,
+            width: existing.width,
+            height: existing.height,
+          },
+          detachedYet: true,
+        };
+        return;
+      }
+
+      const refMap: Record<WorkspaceWindowId, HTMLDivElement | null> = {
+        world: dockedWorldRef.current,
+        visual: dockedVisualRef.current,
+        tasks: dockedTasksRef.current,
+        chat: dockedChatRef.current,
+      };
+      const domRect = refMap[id]?.getBoundingClientRect();
+      if (!domRect) return;
+      const width = Math.max(280, Math.min(Math.round(domRect.width), window.innerWidth - 32));
+      const height = Math.max(220, Math.min(Math.round(domRect.height), window.innerHeight - 76));
+      activeLayoutDragRef.current = {
+        kind: 'window_move',
+        id,
+        startX: e.clientX,
+        startY: e.clientY,
+        startRect: {
+          x: Math.max(WORKSPACE_EDGE_INSET, Math.round(domRect.left)),
+          y: Math.max(WORKSPACE_TOP_INSET, Math.round(domRect.top)),
+          width,
+          height,
+        },
+        detachedYet: false,
+      };
+    },
+    [bringWindowToFront, isDesktopLg]
+  );
+
+  const startFloatingResize = useCallback(
+    (id: WorkspaceWindowId, dir: ResizeDirection, e: ReactPointerEvent<HTMLDivElement>) => {
+      const existing = workspaceLayoutRef.current.detached[id];
+      if (!existing) return;
+      bringWindowToFront(id);
+      activeLayoutDragRef.current = {
+        kind: 'window_resize',
+        id,
+        dir,
+        startX: e.clientX,
+        startY: e.clientY,
+        startRect: {
+          x: existing.x,
+          y: existing.y,
+          width: existing.width,
+          height: existing.height,
+        },
+      };
+    },
+    [bringWindowToFront]
+  );
+
+  const updateActiveSpeaker = useCallback(
+    (next: { type: SpeakerType; name: string }, reason?: string) => {
+      const normalized = {
+        type: next.type,
+        name:
+          next.type === 'owner'
+            ? userNameRef.current || 'Friend'
+            : next.name.trim() || 'Guest',
+      };
+      const prev = activeSpeakerRef.current;
+      const changed = prev.type !== normalized.type || prev.name !== normalized.name;
+      activeSpeakerRef.current = normalized;
+      setActiveSpeaker(normalized);
+      if (changed) {
+        appendLog(
+          'info',
+          'Speaker ID',
+          `${reason ? `${reason}: ` : ''}Active speaker -> ${normalized.name} (${normalized.type === 'guest' ? 'Guest · Owner memory locked' : 'Owner'})`
+        );
+        if (liveConnectedRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'speaker_context',
+              speakerType: normalized.type,
+              speakerName: normalized.name,
+              spokenAt: new Date().toISOString(),
+            })
+          );
+        }
+      }
+    },
+    [appendLog]
+  );
 
   const recordVoiceCommand = useCallback(
     (transcript: string, mode: VoiceCommandEntry['mode']) => {
       const clean = transcript.trim();
       if (!clean) return;
+      const speaker = activeSpeakerRef.current;
       setVoiceHistory((prev) => [
         {
           id: makeUniqueId('vox'),
@@ -789,6 +1521,8 @@ export default function App() {
           mode,
           language: settings.speechLang,
           timestamp: new Date().toISOString(),
+          speakerType: speaker.type,
+          speakerName: speaker.name,
         },
         ...prev.slice(0, 59),
       ]);
@@ -838,6 +1572,17 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
+  // Subscribe to Firestore quota exhaustion events so retries pause cleanly with one clear notice
+  useEffect(() => {
+    if (isFirestoreWritePaused()) {
+      appendLog('info', 'Firestore Sync', getFirestoreQuotaNotice());
+    }
+    return onFirestoreWriteQuotaExceeded((notice) => {
+      setErrorBanner(notice);
+      appendLog('error', 'Firestore Quota', notice);
+    });
+  }, [appendLog]);
+
   // Firebase Auth listener & initial Firestore hydration for signed-in user
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
@@ -845,7 +1590,6 @@ export default function App() {
       authUserRef.current = u;
       if (u && u.emailVerified) {
         try {
-          await ensureUserProfileDoc(u);
           const [remoteMemories, remoteChats] = await Promise.all([
             loadMemoriesFromFirestore(u.uid),
             loadChatsFromFirestore(u.uid),
@@ -853,18 +1597,23 @@ export default function App() {
           if (remoteMemories.length > 0) {
             setMemories((prev) => dedupeById([...remoteMemories, ...prev]));
           }
-          const knownIds = getKnownRemoteMemoryIds(u.uid);
-          const localOnly = memoriesRef.current.filter(
-            (m) => m.content.trim() && !knownIds.has(sanitizeFirestoreId(m.id))
-          );
-          if (localOnly.length > 0) {
-            queueMemoryUpsertsBatch(u.uid, localOnly);
-          }
           if (remoteChats.length > 0) {
             setMessages((prev) => dedupeById([...prev, ...remoteChats]).slice(-60));
           }
+          if (!isFirestoreWritePaused()) {
+            await ensureUserProfileDoc(u);
+            const knownIds = getKnownRemoteMemoryIds(u.uid);
+            const localOnly = memoriesRef.current.filter(
+              (m) => m.content.trim() && !knownIds.has(sanitizeFirestoreId(m.id))
+            );
+            if (localOnly.length > 0 && !isFirestoreWritePaused()) {
+              queueMemoryUpsertsBatch(u.uid, localOnly);
+            }
+          }
         } catch (err) {
-          console.error('Firestore sync error:', err);
+          if (!isFirestoreQuotaError(err)) {
+            console.error('Firestore sync error:', err);
+          }
         }
       }
     });
@@ -975,9 +1724,25 @@ export default function App() {
     }
   }, [appendLog, settings.cameraAwareness, stopCameraAwareness]);
 
+  const resetLiveJarvisPipeline = useCallback(() => {
+    liveJarvisSessionSeqRef.current += 1;
+    liveJarvisFlushedLenRef.current = 0;
+    liveJarvisPendingSegmentsRef.current = 0;
+    liveJarvisPlayChainRef.current = Promise.resolve();
+    for (const ac of liveJarvisAbortControllersRef.current) {
+      try {
+        ac.abort();
+      } catch {
+        // ignore
+      }
+    }
+    liveJarvisAbortControllersRef.current.clear();
+  }, []);
+
   // Stop any ongoing TTS or SpeechSynthesis
   const stopSpeaking = useCallback(() => {
     ttsRequestIdRef.current += 1;
+    resetLiveJarvisPipeline();
     if (speechPulseRef.current) {
       window.clearInterval(speechPulseRef.current);
       speechPulseRef.current = null;
@@ -993,11 +1758,11 @@ export default function App() {
     }
     setJarvisElevenLabsSpeaking(false);
     setAudioLevel(0);
-  }, []);
+  }, [resetLiveJarvisPipeline]);
 
-  // Reliable Browser SpeechSynthesis fallback so AI ALWAYS talks audibly
+  // Reliable Browser SpeechSynthesis fallback locked by active persona language
   const speakWithBrowserFallback = useCallback(
-    (text: string) => {
+    (text: string, overridePersonaId?: PersonaId) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         setCompanionState('standby');
         return;
@@ -1006,15 +1771,46 @@ export default function App() {
         window.speechSynthesis.cancel();
         window.speechSynthesis.resume();
         const utterance = new SpeechSynthesisUtterance(text);
-        const hasBengali = /[\u0980-\u09FF]/.test(text);
-        utterance.lang = hasBengali ? 'bn-BD' : 'en-US';
-        utterance.rate = Math.min(1.6, Math.max(0.65, settings.voiceSpeed || 1));
-        utterance.pitch = Math.min(1.35, Math.max(0.75, settings.voicePitch || 1));
+        const targetPersonaId: PersonaId = overridePersonaId || activePersonaIdRef.current;
+        const isJarvis = targetPersonaId === 'jarvis';
+        const resolvedLang = resolveSpokenLanguage(text, targetPersonaId);
+        utterance.lang =
+          resolvedLang === 'bn' ? 'bn-BD' : resolvedLang === 'hi' ? 'hi-IN' : isJarvis ? 'en-GB' : 'en-US';
+        const voiceExpr = emotionalStateRef.current.voiceExpression;
+        utterance.rate = isJarvis
+          ? Math.min(1.6, Math.max(0.65, settings.voiceSpeed || 1))
+          : Math.min(1.45, Math.max(0.72, (settings.voiceSpeed || 1) * voiceExpr.speedMultiplier));
+        utterance.pitch = isJarvis
+          ? Math.min(1.05, Math.max(0.75, (settings.voicePitch || 1) * 0.9))
+          : Math.min(1.15, Math.max(0.8, (settings.voicePitch || 1) * voiceExpr.pitchMultiplier));
 
         const voices = window.speechSynthesis.getVoices();
-        const preferred = voices.find((v) =>
-          hasBengali ? v.lang.startsWith('bn') : v.lang.startsWith('en')
-        );
+        const isHindiOrIndianVoice = (v: SpeechSynthesisVoice) =>
+          /^(hi|en-in)/i.test(v.lang) ||
+          /(hindi|heera|ravi|rishi|veena|lekha|swara|madhur|india)/i.test(v.name);
+
+        let preferred: SpeechSynthesisVoice | undefined;
+        if (resolvedLang === 'bn') {
+          preferred = voices.find((v) => v.lang.startsWith('bn'));
+        } else if (resolvedLang === 'hi') {
+          preferred = voices.find((v) => v.lang.startsWith('hi'));
+        } else if (isJarvis) {
+          const nonHindiEnglish = voices.filter(
+            (v) => v.lang.startsWith('en') && !isHindiOrIndianVoice(v)
+          );
+          preferred =
+            nonHindiEnglish.find((v) =>
+              /(daniel|uk english male|george|ryan|arthur|oliver|guy|david|alex|aaron)/i.test(
+                v.name
+              )
+            ) ||
+            nonHindiEnglish.find((v) => /^en[-_]gb/i.test(v.lang)) ||
+            nonHindiEnglish[0];
+        } else {
+          preferred =
+            voices.find((v) => v.lang.startsWith('en') && !isHindiOrIndianVoice(v)) ||
+            voices.find((v) => v.lang.startsWith('en'));
+        }
         if (preferred) utterance.voice = preferred;
 
         setCompanionState('speaking');
@@ -1070,6 +1866,8 @@ export default function App() {
       unlockAudioPlayback();
       stopSpeaking();
       const reqId = ttsRequestIdRef.current;
+      const resolvedLang = resolveSpokenLanguage(clean, targetPersonaId);
+      notifyLanguageSwitchIfChanged(resolvedLang, true);
       setCompanionState('speaking');
 
       const onFinished = () => {
@@ -1103,95 +1901,194 @@ export default function App() {
 
         if (targetPersonaId === 'jarvis') {
           const ttsStart = performance.now();
-          const res = await fetch('/api/tts/jarvis', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: clean,
-              mode: 'jarvis',
-            }),
-          });
-          if (ttsRequestIdRef.current !== reqId) return;
-          const clientLatencyMs = Math.max(1, Math.round(performance.now() - ttsStart));
-          const data = (await res.json()) as {
-            audioBase64?: string;
-            mimeType?: string;
-            cached?: boolean;
-            error?: string;
-            telemetry?: {
-              latencyMs: number;
-              cached: boolean;
-              event?: JarvisTtsTelemetryEvent;
-              summary?: JarvisTtsTelemetrySummary;
-            };
-          };
-
-          if (data.telemetry?.summary) {
-            const telSummary = data.telemetry.summary;
-            const telEvent = data.telemetry.event;
-            setJarvisTelemetry((prev) => ({
-              summary: telSummary,
-              events: telEvent
-                ? [telEvent, ...(prev?.events || []).filter((e) => e.id !== telEvent.id)].slice(0, 25)
-                : prev?.events || [],
-            }));
-          }
-
-          if (!res.ok || !data.audioBase64) {
-            const backendLatency = data.telemetry?.latencyMs ?? clientLatencyMs;
-            appendLog(
-              'error',
-              'JARVIS TTS · ElevenLabs',
-              `Fallback (${backendLatency}ms): ${data.error || 'ElevenLabs TTS unavailable'}`
-            );
-            throw new Error(data.error || 'JARVIS ElevenLabs TTS unavailable');
-          }
-
-          const backendLatency = data.telemetry?.latencyMs ?? clientLatencyMs;
-          const cacheSummary = data.telemetry?.summary
-            ? ` · Cache ${data.telemetry.summary.cacheSize}/${data.telemetry.summary.cacheMax} (${data.telemetry.summary.cacheHitRatePercent}% hit)`
-            : '';
-          appendLog(
-            'info',
-            'JARVIS TTS · ElevenLabs',
-            `Latency ${backendLatency}ms · ${data.cached ? 'LRU Cache HIT' : 'ElevenLabs API'}${cacheSummary}`
-          );
-
-          audioBase64 = data.audioBase64;
-          audioMimeType = data.mimeType || 'audio/mpeg';
-          isElevenLabsAudio = true;
-        } else {
-          audioBase64 = prebuiltWavBase64;
-          if (!audioBase64) {
-            const res = await fetch('/api/tts', {
+          let elevenLabsSucceeded = false;
+          const activeJarvisVoiceId =
+            settings.jarvisVoiceId?.trim() || DEFAULT_JARVIS_VOICE_ID;
+          try {
+            const res = await fetch('/api/tts/jarvis', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 text: clean,
-                voiceName: overrideVoice || activePersona.voiceName,
+                mode: 'jarvis',
+                language: resolvedLang,
+                voiceId: activeJarvisVoiceId,
               }),
             });
             if (ttsRequestIdRef.current !== reqId) return;
+            const clientLatencyMs = Math.max(1, Math.round(performance.now() - ttsStart));
             const data = (await res.json()) as {
+              audioBase64?: string;
+              mimeType?: string;
+              voiceLabel?: string;
+              planNotice?: string | null;
+              cached?: boolean;
+              error?: string;
+              telemetry?: {
+                event?: JarvisTtsTelemetryEvent;
+                summary?: JarvisTtsTelemetrySummary;
+              };
+            };
+
+            if (data.telemetry?.summary) {
+              const telSummary = data.telemetry.summary;
+              const telEvent = data.telemetry.event;
+              setJarvisTelemetry((prev) => ({
+                summary: telSummary,
+                events: telEvent
+                  ? [telEvent, ...(prev?.events || []).filter((e) => e.id !== telEvent.id)].slice(0, 25)
+                  : prev?.events || [],
+              }));
+            }
+
+            if (res.ok && data.audioBase64) {
+              const backendLatency =
+                data.telemetry?.event?.latencyMs ??
+                data.telemetry?.summary?.lastLatencyMs ??
+                clientLatencyMs;
+              const cacheSummary = data.telemetry?.summary
+                ? ` · Cache ${data.telemetry.summary.cacheSize}/${data.telemetry.summary.cacheMax} (${data.telemetry.summary.cacheHitRatePercent}% hit)`
+                : '';
+              const voiceTag = data.voiceLabel ? ` · ${data.voiceLabel}` : '';
+              appendLog(
+                'info',
+                'JARVIS TTS · ElevenLabs',
+                `Latency ${backendLatency}ms · ${data.cached ? 'LRU Cache HIT' : 'ElevenLabs API'}${voiceTag}${cacheSummary}`
+              );
+              if (data.planNotice && shownJarvisPlanNoticeRef.current !== data.planNotice) {
+                shownJarvisPlanNoticeRef.current = data.planNotice;
+                setErrorBanner(data.planNotice);
+              }
+              audioBase64 = data.audioBase64;
+              audioMimeType = data.mimeType || 'audio/mpeg';
+              isElevenLabsAudio = true;
+              elevenLabsSucceeded = true;
+            } else {
+              const backendLatency =
+                data.telemetry?.event?.latencyMs ??
+                data.telemetry?.summary?.lastLatencyMs ??
+                clientLatencyMs;
+              appendLog(
+                'error',
+                'JARVIS TTS · ElevenLabs',
+                `Fallback (${backendLatency}ms): ${data.error || 'ElevenLabs TTS unavailable'}`
+              );
+            }
+          } catch {
+            // Fall through to Gemini Charon voice before browser speechSynthesis
+          }
+
+          if (!elevenLabsSucceeded) {
+            if (ttsRequestIdRef.current !== reqId) return;
+            const geminiRes = await fetch('/api/tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: clean,
+                voiceName: 'Charon',
+              }),
+            });
+            if (ttsRequestIdRef.current !== reqId) return;
+            const geminiData = (await geminiRes.json()) as {
               audioBase64?: string;
               mimeType?: string;
               error?: string;
             };
-            if (!res.ok || !data.audioBase64) {
-              throw new Error(data.error || 'TTS failed');
+            if (!geminiRes.ok || !geminiData.audioBase64) {
+              throw new Error(geminiData.error || 'JARVIS fallback TTS unavailable');
             }
-            audioBase64 = data.audioBase64;
-            audioMimeType = data.mimeType || 'audio/wav';
+            audioBase64 = geminiData.audioBase64;
+            audioMimeType = geminiData.mimeType || 'audio/wav';
+            isElevenLabsAudio = false;
+          }
+        } else {
+          audioBase64 = prebuiltWavBase64;
+          const activeVoiceExpr = emotionalStateRef.current.voiceExpression;
+          if (!audioBase64) {
+            let mayaElevenLabsOk = false;
+            const activeMayaVoiceId =
+              settings.mayaVoiceId?.trim() || DEFAULT_MAYA_VOICE_ID;
+            try {
+              const mayaRes = await fetch('/api/tts/maya', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  text: clean,
+                  language: resolvedLang,
+                  voiceId: activeMayaVoiceId,
+                  voiceExpression: activeVoiceExpr,
+                }),
+              });
+              if (ttsRequestIdRef.current !== reqId) return;
+              const mayaData = (await mayaRes.json()) as {
+                audioBase64?: string;
+                mimeType?: string;
+                voiceUsed?: string;
+              };
+              if (mayaRes.ok && mayaData.audioBase64) {
+                audioBase64 = mayaData.audioBase64;
+                audioMimeType = mayaData.mimeType || 'audio/mpeg';
+                isElevenLabsAudio = true;
+                mayaElevenLabsOk = true;
+              }
+            } catch {
+              // Fall back gracefully to Gemini deep Kore voice
+            }
+
+            if (!mayaElevenLabsOk) {
+              if (ttsRequestIdRef.current !== reqId) return;
+              const res = await fetch('/api/tts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  text: clean,
+                  voiceName: overrideVoice || activePersona.voiceName,
+                  personaId: targetPersonaId,
+                  language: resolvedLang,
+                  voiceExpression: activeVoiceExpr,
+                }),
+              });
+              if (ttsRequestIdRef.current !== reqId) return;
+              const data = (await res.json()) as {
+                audioBase64?: string;
+                mimeType?: string;
+                error?: string;
+              };
+              if (!res.ok || !data.audioBase64) {
+                throw new Error(data.error || 'TTS failed');
+              }
+              audioBase64 = data.audioBase64;
+              audioMimeType = data.mimeType || 'audio/wav';
+            }
           }
         }
 
         if (ttsRequestIdRef.current !== reqId || !audioBase64) return;
 
-        setJarvisElevenLabsSpeaking(isElevenLabsAudio);
+        setJarvisElevenLabsSpeaking(targetPersonaId === 'jarvis' && isElevenLabsAudio);
         startPulse(true);
+        const voiceExpr = emotionalStateRef.current.voiceExpression;
+        const targetPitch =
+          targetPersonaId === 'gf'
+            ? isElevenLabsAudio
+              ? voiceExpr.timbre === 'velvet_intimate'
+                ? 0.96
+                : voiceExpr.timbre === 'deep_warm'
+                  ? 0.98
+                  : 1.0
+              : Math.max(0.82, Math.min(1.12, (settings.voicePitch || 1) * voiceExpr.pitchMultiplier))
+            : isElevenLabsAudio
+              ? 1.0
+              : settings.voicePitch;
+        const targetSpeed =
+          targetPersonaId === 'gf'
+            ? isElevenLabsAudio
+              ? Math.max(0.8, Math.min(1.35, (settings.voiceSpeed || 1) * (0.98 + (voiceExpr.speedMultiplier - 1) * 0.5)))
+              : Math.max(0.75, Math.min(1.45, (settings.voiceSpeed || 1) * voiceExpr.speedMultiplier))
+            : settings.voiceSpeed;
         const playedViaWebAudio = await playWavBase64(audioBase64, onFinished, {
-          speed: settings.voiceSpeed,
-          pitch: settings.voicePitch,
+          speed: targetSpeed,
+          pitch: targetPitch,
         });
         if (ttsRequestIdRef.current !== reqId) return;
         if (playedViaWebAudio) {
@@ -1204,13 +2101,13 @@ export default function App() {
         }
         startPulse(false);
         const audio = new Audio(`data:${audioMimeType};base64,${audioBase64}`);
-        audio.playbackRate = Math.min(1.6, Math.max(0.65, settings.voiceSpeed || 1));
+        audio.playbackRate = Math.min(1.6, Math.max(0.65, targetSpeed || 1));
         ttsAudioRef.current = audio;
         audio.onended = onFinished;
         audio.onerror = () => {
           if (ttsRequestIdRef.current === reqId) {
             setJarvisElevenLabsSpeaking(false);
-            speakWithBrowserFallback(clean);
+            speakWithBrowserFallback(clean, targetPersonaId);
           }
         };
 
@@ -1219,12 +2116,15 @@ export default function App() {
         if (ttsRequestIdRef.current !== reqId) return;
         setJarvisElevenLabsSpeaking(false);
         // Graceful fallback keeps text chat & conversation flowing even if TTS fails or rate-limits
-        speakWithBrowserFallback(clean);
+        speakWithBrowserFallback(clean, targetPersonaId);
       }
     },
     [
       activePersona.voiceName,
       appendLog,
+      notifyLanguageSwitchIfChanged,
+      settings.jarvisVoiceId,
+      settings.mayaVoiceId,
       settings.voicePitch,
       settings.voiceSpeed,
       speakWithBrowserFallback,
@@ -1524,20 +2424,29 @@ export default function App() {
           };
           if (!res.ok) throw new Error(data.error || 'YouTube search failed');
           const videos = data.results || [];
+          const best = videos.find((v) => v.embeddable !== false) || videos[0];
+          const watchUrl = best ? `https://www.youtube.com/watch?v=${best.videoId}` : url;
           setBrowserTabs((prev) =>
-            prev.map((t) =>
-              t.id === tabId
-                ? {
-                    ...t,
-                    title: `YouTube: ${searchQ}`,
-                    query: searchQ,
-                    youtubeResults: videos,
-                    activeVideoId: videos[0]?.videoId,
-                    loading: false,
-                    error: videos.length === 0 ? 'No playable YouTube matches found.' : undefined,
-                  }
-                : t
-            )
+            prev.map((t) => {
+              if (t.id !== tabId) return t;
+              const nextHistory =
+                watchUrl && t.history[t.historyIndex] !== watchUrl
+                  ? [...t.history.slice(0, t.historyIndex + 1), watchUrl]
+                  : t.history;
+              return {
+                ...t,
+                url: watchUrl,
+                title: best?.title ? `YouTube: ${best.title}` : `YouTube: ${searchQ}`,
+                query: searchQ,
+                youtubeResults: videos,
+                activeVideoId: best?.videoId,
+                engineActive: true,
+                history: nextHistory,
+                historyIndex: nextHistory.length - 1,
+                loading: false,
+                error: videos.length === 0 ? 'No playable YouTube matches found.' : undefined,
+              };
+            })
           );
         } catch (err) {
           setBrowserTabs((prev) =>
@@ -1555,16 +2464,30 @@ export default function App() {
         return;
       }
 
-      // For standard web pages/searches, let the Live Browser iframe (/api/browser/proxy) render immediately
-      // and populate AI Reader metadata quietly in the background without blocking UI loading state.
-      if (siteMode === 'web') {
-        setBrowserTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId ? { ...t, loading: false, proxySupported: true, error: undefined } : t
-          )
-        );
-      }
+      // For real Chromium web tabs, the Chromium engine streams live pixels and metadata over /ws/browser.
+      setBrowserTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                loading: false,
+                proxySupported: true,
+                engineActive: true,
+                error: undefined,
+              }
+            : t
+        )
+      );
+    },
+    []
+  );
 
+  const loadReaderSummary = useCallback(
+    async (tabId: string, url: string, siteMode: BrowserSiteMode, query?: string) => {
+      if (!url.startsWith('http')) return;
+      setBrowserTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, loading: true, error: undefined } : t))
+      );
       try {
         const res = await fetch('/api/browser/web-browse', {
           method: 'POST',
@@ -1573,23 +2496,19 @@ export default function App() {
         });
         const data = (await res.json()) as {
           title?: string;
-          url?: string;
           summary?: string;
           links?: Array<{ title: string; url: string; snippet?: string }>;
-          proxySupported?: boolean;
           error?: string;
         };
-        if (!res.ok) throw new Error(data.error || 'Failed to load page');
+        if (!res.ok) throw new Error(data.error || 'AI Reader failed');
         setBrowserTabs((prev) =>
           prev.map((t) =>
             t.id === tabId
               ? {
                   ...t,
                   title: data.title || t.title,
-                  url: siteMode === 'web' ? t.url : data.url || url,
                   webSummary: data.summary,
                   webLinks: data.links || [],
-                  proxySupported: siteMode === 'web' ? true : data.proxySupported,
                   loading: false,
                   error: undefined,
                 }
@@ -1603,17 +2522,83 @@ export default function App() {
               ? {
                   ...t,
                   loading: false,
-                  error:
-                    siteMode === 'web'
-                      ? undefined
-                      : err instanceof Error
-                        ? err.message
-                        : 'Could not browse page',
+                  error: err instanceof Error ? err.message : 'AI Reader failed',
                 }
               : t
           )
         );
       }
+    },
+    []
+  );
+
+  const syncEngineTabState = useCallback(
+    (
+      tabId: string,
+      patch: Partial<
+        Pick<
+          BrowserTab,
+          | 'url'
+          | 'title'
+          | 'faviconUrl'
+          | 'loading'
+          | 'canGoBack'
+          | 'canGoForward'
+          | 'zoomFactor'
+          | 'error'
+          | 'engineActive'
+        >
+      >
+    ) => {
+      setBrowserTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== tabId) return t;
+          const nextUrl = patch.url ?? t.url;
+          let nextHistory = t.history;
+          let nextIdx = t.historyIndex;
+          if (nextUrl && nextUrl !== 'about:blank' && nextUrl !== t.url) {
+            nextHistory = [...t.history.slice(0, t.historyIndex + 1), nextUrl];
+            nextIdx = nextHistory.length - 1;
+          }
+          return {
+            ...t,
+            ...patch,
+            url: nextUrl,
+            history: nextHistory,
+            historyIndex: nextIdx,
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const openEnginePopupTab = useCallback(
+    (payload: { tabId: string; openerTabId?: string; url: string; title?: string }) => {
+      const nextUrl = payload.url && payload.url !== 'about:blank' ? payload.url : 'nova://home';
+      const newTab: BrowserTab = {
+        id: payload.tabId,
+        title: payload.title || 'New Tab',
+        url: nextUrl,
+        siteMode: nextUrl === 'nova://home' ? 'home' : 'web',
+        engineActive: true,
+        history: [nextUrl],
+        historyIndex: 0,
+      };
+      setBrowserTabs((prev) => {
+        if (prev.some((t) => t.id === payload.tabId)) return prev;
+        if (payload.openerTabId) {
+          const openerIdx = prev.findIndex((t) => t.id === payload.openerTabId);
+          if (openerIdx >= 0) {
+            const copy = [...prev];
+            copy.splice(openerIdx + 1, 0, newTab);
+            return copy;
+          }
+        }
+        return [...prev, newTab];
+      });
+      setActiveBrowserTabId(payload.tabId);
+      setBrowserOpen(true);
     },
     []
   );
@@ -1625,30 +2610,139 @@ export default function App() {
         setBrowserOpen(false);
         return;
       }
+      if (actLower === 'minimize') {
+        setBrowserOpen(true);
+        setBrowserWindowState('minimized');
+        return;
+      }
+      if (actLower === 'maximize') {
+        setBrowserOpen(true);
+        setBrowserWindowState('maximized');
+        return;
+      }
+      if (actLower === 'restore') {
+        setBrowserOpen(true);
+        setBrowserWindowState('normal');
+        return;
+      }
+
+      if (actLower === 'close_tab') {
+        setBrowserTabs((prev) => {
+          const hint = target.trim().toLowerCase();
+          const matchedTab = hint
+            ? prev.find(
+                (t) =>
+                  t.id === target ||
+                  t.siteMode.toLowerCase() === hint ||
+                  t.title.toLowerCase().includes(hint) ||
+                  t.url.toLowerCase().includes(hint)
+              )
+            : undefined;
+          const closingId = matchedTab?.id || activeBrowserTabId || prev[0]?.id;
+          if (!closingId) return prev;
+          if (prev.length <= 1) {
+            setBrowserOpen(false);
+            return prev;
+          }
+          const filtered = prev.filter((t) => t.id !== closingId);
+          if (activeBrowserTabId === closingId && filtered[0]) {
+            setActiveBrowserTabId(filtered[0].id);
+          }
+          return filtered;
+        });
+        return;
+      }
+
+      if (actLower === 'switch_tab') {
+        setBrowserOpen(true);
+        setBrowserWindowState((prev) => (prev === 'minimized' ? 'normal' : prev));
+        const hint = target.trim().toLowerCase();
+        if (hint === 'next' && browserTabs.length > 1) {
+          const curIdx = browserTabs.findIndex((t) => t.id === activeBrowserTabId);
+          const nextTab = browserTabs[(curIdx + 1) % browserTabs.length];
+          if (nextTab) setActiveBrowserTabId(nextTab.id);
+          return;
+        }
+        if ((hint === 'prev' || hint === 'previous') && browserTabs.length > 1) {
+          const curIdx = browserTabs.findIndex((t) => t.id === activeBrowserTabId);
+          const prevTab = browserTabs[(curIdx - 1 + browserTabs.length) % browserTabs.length];
+          if (prevTab) setActiveBrowserTabId(prevTab.id);
+          return;
+        }
+        const numericIdx = /^\d+$/.test(hint) ? Number(hint) - 1 : -1;
+        const matched =
+          numericIdx >= 0 && numericIdx < browserTabs.length
+            ? browserTabs[numericIdx]
+            : browserTabs.find(
+                (t) =>
+                  t.id === target ||
+                  t.siteMode.toLowerCase() === hint ||
+                  t.title.toLowerCase().includes(hint) ||
+                  t.url.toLowerCase().includes(hint)
+              );
+        if (matched) {
+          setActiveBrowserTabId(matched.id);
+        }
+        return;
+      }
 
       setBrowserOpen(true);
+      setBrowserWindowState((prev) => (prev === 'minimized' ? 'normal' : prev));
 
       if (
         actLower === 'pause_media' ||
         actLower === 'resume_media' ||
+        actLower === 'play_media' ||
+        actLower === 'toggle_media' ||
         actLower === 'next_track' ||
+        actLower === 'previous_track' ||
+        actLower === 'mute_media' ||
+        actLower === 'unmute_media' ||
+        actLower === 'seek_forward' ||
+        actLower === 'seek_backward' ||
+        actLower === 'skip_ad' ||
         actLower === 'scroll_down' ||
-        actLower === 'scroll_up'
+        actLower === 'scroll_up' ||
+        actLower === 'scroll_top' ||
+        actLower === 'scroll_bottom' ||
+        actLower === 'back' ||
+        actLower === 'forward' ||
+        actLower === 'reload' ||
+        actLower === 'stop' ||
+        actLower === 'zoom_in' ||
+        actLower === 'zoom_out' ||
+        actLower === 'zoom_reset' ||
+        actLower === 'bookmark' ||
+        actLower === 'history' ||
+        actLower === 'downloads' ||
+        actLower === 'save_pdf' ||
+        actLower === 'find'
       ) {
-        setBrowserCmdTrigger({ action: actLower, ts: Date.now() });
+        setBrowserCmdTrigger({ action: actLower, target: target || undefined, text: query, ts: Date.now() });
         return;
       }
 
+      const isExplicitHttp = /^https?:\/\//i.test(target.trim());
+
       if (actLower === 'new_tab') {
         const newId = makeUniqueId('tab');
-        const siteMode = resolveSiteMode(target || 'home');
+        const siteMode: BrowserSiteMode = isExplicitHttp ? 'web' : resolveSiteMode(target || 'home');
         const url = resolveCanonicalUrl(target || 'home', query);
+        let tabTitle = siteMode === 'home' ? 'New Tab' : siteMode.toUpperCase();
+        if (isExplicitHttp) {
+          try {
+            tabTitle = new URL(url).hostname.replace(/^www\./, '');
+          } catch {
+            tabTitle = 'New Tab';
+          }
+        }
         const newTab: BrowserTab = {
           id: newId,
-          title: siteMode === 'home' ? 'Nova Home' : siteMode.toUpperCase(),
+          title: tabTitle,
           url,
           siteMode,
           query,
+          engineActive: siteMode !== 'home',
           history: [url],
           historyIndex: 0,
         };
@@ -1658,10 +2752,10 @@ export default function App() {
         return;
       }
 
-      const siteMode = resolveSiteMode(target);
+      const siteMode: BrowserSiteMode = isExplicitHttp && !query ? 'web' : resolveSiteMode(target);
       const url = resolveCanonicalUrl(target, query);
       const existingSameSite =
-        siteMode !== 'web' && siteMode !== 'home'
+        !isExplicitHttp && siteMode !== 'web' && siteMode !== 'home'
           ? browserTabs.find((t) => t.siteMode === siteMode)
           : undefined;
       const targetTabId = existingSameSite?.id || activeBrowserTabId || browserTabs[0]?.id;
@@ -1682,7 +2776,7 @@ export default function App() {
                 : siteMode === 'spotify'
                   ? 'Spotify'
                   : siteMode === 'home'
-                    ? 'Nova Home'
+                    ? 'New Tab'
                     : query || target.replace(/^https?:\/\//i, '').split('/')[0] || 'Nova Web';
 
       setBrowserTabs((prev) =>
@@ -1719,8 +2813,15 @@ export default function App() {
   const switchPersonality = useCallback(
     (targetId: PersonaId): string => {
       const normalized: PersonaId = targetId === 'jarvis' ? 'jarvis' : 'gf';
+      const changed = activePersonaIdRef.current !== normalized;
       activePersonaIdRef.current = normalized;
       setActivePersonaId(normalized);
+      if (changed) {
+        // Set context boundary so prior persona's replies don't bleed into the new persona
+        personaContextFloorRef.current = messagesRef.current.length;
+        setJarvisElevenLabsSpeaking(false);
+        notifyLanguageSwitchIfChanged(normalized === 'gf' ? 'bn' : 'hi', true);
+      }
       setSettings((s) => ({
         ...s,
         characterVisualMode: normalized === 'jarvis' ? 'classic' : 'new',
@@ -1728,19 +2829,21 @@ export default function App() {
       appendLog(
         'action',
         'Personality',
-        normalized === 'jarvis' ? 'Switched to JARVIS Mode (Classic · Charon)' : 'Switched to GF Mode (New · Kore)'
+        normalized === 'jarvis'
+          ? 'Switched to JARVIS Mode (Hindi · ElevenLabs)'
+          : 'Switched to Maya GF Mode (Bangla · Deep Real Voice)'
       );
-      if (liveConnected) {
+      if (changed && liveConnectedRef.current) {
         stopLiveVoiceRef.current();
         window.setTimeout(() => {
           void startLiveVoiceRef.current(normalized);
         }, 280);
       }
       return normalized === 'jarvis'
-        ? 'JARVIS mode online. Ready for your command.'
-        : 'GF mode on. Bolo ki korte hobe?';
+        ? 'जार्विस मोड सक्रिय है। बताइए, क्या आदेश है?'
+        : 'হুম, আমি মায়া চলে এসেছি জান... তোমাকে খুব মিস করছিলাম। কেমন আছো?';
     },
-    [appendLog, liveConnected]
+    [appendLog, notifyLanguageSwitchIfChanged]
   );
 
   // Execute client-side desktop/workspace actions returned by Gemini tools
@@ -1849,8 +2952,8 @@ export default function App() {
           action: {
             id: makeUniqueId('act'),
             type: 'browser_youtube',
-            label: `Playing "${query}" in Nova Browser`,
-            detail: 'YouTube Player active inside Nova Personal Browser',
+            label: `Playing "${query}" on YouTube`,
+            detail: 'Opening video watch page with live stereo audio in Nova Browser',
             url: `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
             timestamp: now,
           },
@@ -1864,17 +2967,80 @@ export default function App() {
         const action = args.action ? String(args.action).trim() : 'open';
         openBrowserUrl(target, query, action);
         const canonical = resolveCanonicalUrl(target, query);
-        appendLog('action', 'Nova Browser', `Opened ${canonical}`);
+        appendLog('action', 'Nova Browser', `${action}: ${canonical}`);
         return {
           action: {
             id: makeUniqueId('act'),
             type: 'browser_navigate',
-            label: query ? `${target}: ${query}` : `Opened ${target} in Nova Browser`,
+            label: query ? `${target}: ${query}` : `Browser (${action}): ${target}`,
             detail: canonical,
             url: canonical.startsWith('http') ? canonical : undefined,
             timestamp: now,
           },
           toolResult: { status: 'navigated_in_nova_browser', target, url: canonical, action },
+        };
+      }
+
+      if (name === 'browser_control') {
+        const ctrlAction = String(args.action || '').toLowerCase().trim();
+        const ctrlTarget = args.target ? String(args.target).trim() : '';
+        const ctrlText = args.text ? String(args.text).trim() : undefined;
+        const ctrlSubmit = Boolean(args.submit);
+
+        if (ctrlAction === 'click' || ctrlAction === 'type' || ctrlAction === 'press_key' || ctrlAction === 'read_page') {
+          if (ctrlAction !== 'read_page') {
+            setBrowserOpen(true);
+            setBrowserWindowState((prev) => (prev === 'minimized' ? 'normal' : prev));
+          }
+          try {
+            const resp = await fetch('/api/browser/automate', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tabId: activeBrowserTabId,
+                action: ctrlAction,
+                target: ctrlTarget || undefined,
+                text: ctrlText,
+                submit: ctrlSubmit,
+              }),
+            });
+            const data = (await resp.json()) as Record<string, unknown>;
+            appendLog('action', 'Nova Browser Control', `${ctrlAction} ${ctrlTarget || ctrlText || ''}`.trim());
+            return {
+              action: {
+                id: makeUniqueId('act'),
+                type: 'browser_navigate',
+                label: `Browser ${ctrlAction}${ctrlTarget ? `: ${ctrlTarget}` : ''}`,
+                detail: String(data.url || data.error || data.detail || 'Executed on active Chromium tab'),
+                timestamp: now,
+              },
+              toolResult: data,
+            };
+          } catch (err) {
+            return {
+              action: {
+                id: makeUniqueId('act'),
+                type: 'browser_navigate',
+                label: `Browser ${ctrlAction}`,
+                detail: err instanceof Error ? err.message : 'Automation failed',
+                timestamp: now,
+              },
+              toolResult: { ok: false, error: err instanceof Error ? err.message : 'Automation failed' },
+            };
+          }
+        }
+
+        openBrowserUrl(ctrlTarget || 'active', ctrlText, ctrlAction);
+        appendLog('action', 'Nova Browser Control', `${ctrlAction}${ctrlTarget ? ` (${ctrlTarget})` : ''}`);
+        return {
+          action: {
+            id: makeUniqueId('act'),
+            type: 'browser_navigate',
+            label: `Browser: ${ctrlAction.replace(/_/g, ' ')}`,
+            detail: ctrlTarget || ctrlText || 'Applied to active browser window',
+            timestamp: now,
+          },
+          toolResult: { ok: true, status: 'browser_control_executed', action: ctrlAction, target: ctrlTarget, text: ctrlText },
         };
       }
 
@@ -1894,14 +3060,38 @@ export default function App() {
       }
 
       if (name === 'switch_personality') {
+        const rawMode = String(args.mode || '').toLowerCase();
         const targetId: PersonaId =
-          String(args.mode || '').toLowerCase() === 'jarvis' ? 'jarvis' : 'gf';
+          rawMode === 'jarvis' || rawMode === 'jarves' ? 'jarvis' : 'gf';
+        const utterance = lastUserUtteranceRef.current.trim();
+        const explicitIntent = detectPersonaSwitchCommand(utterance);
+        const hasSwitchHint =
+          !utterance ||
+          /(jarvis|jarves|jarvish|maya|gf|girlfriend|nova|mode|switch|personality|বদল|হও|যাও|আসো|দাও|आओ|बदलो|मोड|জারভিস|জার্ভিস|মায়া|মায়া|জিএফ)/i.test(
+            utterance
+          );
+        if (targetId !== activePersonaIdRef.current && explicitIntent !== targetId && !hasSwitchHint) {
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'switch_personality',
+              label: `Kept ${activePersonaIdRef.current === 'jarvis' ? 'JARVIS' : 'Maya'} Mode`,
+              detail: 'Ignored unrequested persona switch',
+              timestamp: now,
+            },
+            toolResult: {
+              status: 'ignored',
+              mode: activePersonaIdRef.current,
+              reason: 'User did not request switching modes.',
+            },
+          };
+        }
         const msg = switchPersonality(targetId);
         return {
           action: {
             id: makeUniqueId('act'),
             type: 'switch_personality',
-            label: targetId === 'jarvis' ? 'Switched to JARVIS Mode' : 'Switched to GF Mode',
+            label: targetId === 'jarvis' ? 'Switched to JARVIS Mode' : 'Switched to Maya GF Mode',
             detail: msg,
             timestamp: now,
           },
@@ -1929,6 +3119,373 @@ export default function App() {
             timestamp: now,
           },
           toolResult: { status: 'created', folderName },
+        };
+      }
+
+      if (name === 'create_vault_item') {
+        const rawType = String(args.itemType || 'note').toLowerCase();
+        const itemType = ['file', 'note', 'folder', 'task'].includes(rawType) ? rawType : 'note';
+        const rawTitle = String(args.title || args.name || args.folderName || 'Untitled').trim();
+        const content = String(args.content || '').trim();
+        const parentFolder = String(args.parentFolder || '').trim().toLowerCase();
+
+        if (itemType === 'task') {
+          const newTask: SubAgentTask = {
+            id: makeUniqueId('task'),
+            agentName: activePersona.name,
+            title: rawTitle,
+            prompt: content || rawTitle,
+            status: 'completed',
+            progress: 100,
+            steps: ['Created via assistant tool'],
+            deliverable: content || `Task "${rawTitle}" created.`,
+            createdAt: now,
+            completedAt: now,
+          };
+          setSubTasks((prev) => [newTask, ...prev]);
+          appendLog('action', 'Tasks', `Created task "${rawTitle}"`);
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'create_file',
+              label: `Created task "${rawTitle}"`,
+              detail: content || 'Added to Background Worker / Tasks',
+              timestamp: now,
+            },
+            toolResult: { status: 'created', itemType: 'task', title: rawTitle },
+          };
+        }
+
+        if (itemType === 'folder') {
+          const newFolder: VirtualFile = {
+            id: makeUniqueId('folder'),
+            name: rawTitle,
+            type: 'folder',
+            parentId: null,
+            updatedAt: now,
+          };
+          setFiles((prev) => [newFolder, ...prev]);
+          appendLog('action', 'Vault', `Created folder "${rawTitle}"`);
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'create_folder',
+              label: `Created folder "${rawTitle}"`,
+              detail: 'Saved to Local File Vault',
+              timestamp: now,
+            },
+            toolResult: { status: 'created', itemType: 'folder', title: rawTitle },
+          };
+        }
+
+        const matchedParent = parentFolder
+          ? files.find(
+              (f) => f.type === 'folder' && f.name.toLowerCase().includes(parentFolder)
+            )
+          : undefined;
+        const normalizedTitle =
+          itemType === 'note' && !rawTitle.includes('.') ? `${rawTitle}.txt` : rawTitle;
+        const newFile: VirtualFile = {
+          id: makeUniqueId('file'),
+          name: normalizedTitle,
+          type: 'file',
+          parentId: matchedParent ? matchedParent.id : null,
+          content,
+          updatedAt: now,
+        };
+        setFiles((prev) => [newFile, ...prev]);
+        appendLog('action', 'Vault', `Created ${itemType} "${normalizedTitle}"`);
+        return {
+          action: {
+            id: makeUniqueId('act'),
+            type: 'create_file',
+            label: `Created ${itemType} "${normalizedTitle}"`,
+            detail: matchedParent
+              ? `Inside folder "${matchedParent.name}"`
+              : content
+                ? content.slice(0, 80)
+                : 'Saved to Vault & Notes',
+            timestamp: now,
+          },
+          toolResult: {
+            status: 'created',
+            itemType,
+            title: normalizedTitle,
+            parentFolder: matchedParent?.name || null,
+          },
+        };
+      }
+
+      if (name === 'delete_vault_item') {
+        const rawType = String(args.itemType || 'any').toLowerCase();
+        const query = String(args.query || '').trim().toLowerCase();
+        const deleteAll = Boolean(args.deleteAll) || query === 'all';
+        let deletedCount = 0;
+        let deletedSummary = '';
+
+        if (rawType === 'visual' || (rawType === 'any' && (query === 'visual' || query === 'diagram'))) {
+          setVisualDiagram(null);
+          deletedCount = 1;
+          deletedSummary = 'Cleared Visual Hub diagram';
+        } else if (rawType === 'chat' || (rawType === 'any' && (query === 'chat' || query === 'messages'))) {
+          deletedCount = messagesRef.current.length || 1;
+          setMessages([]);
+          deletedSummary = 'Cleared chat conversation';
+        } else if (rawType === 'browser_tab') {
+          const matches = deleteAll
+            ? browserTabs
+            : browserTabs.filter(
+                (t) =>
+                  t.title.toLowerCase().includes(query) ||
+                  t.url.toLowerCase().includes(query) ||
+                  t.siteMode.toLowerCase().includes(query)
+              );
+          if (matches.length > 0) {
+            const matchIds = new Set(matches.map((t) => t.id));
+            const remaining = browserTabs.filter((t) => !matchIds.has(t.id));
+            if (remaining.length === 0) {
+              setBrowserOpen(false);
+              setBrowserTabs(INITIAL_BROWSER_TABS.slice(0, 1));
+              setActiveBrowserTabId(INITIAL_BROWSER_TABS[0].id);
+            } else {
+              setBrowserTabs(remaining);
+              if (matchIds.has(activeBrowserTabId)) {
+                setActiveBrowserTabId(remaining[0].id);
+              }
+            }
+            deletedCount = matches.length;
+            deletedSummary = `Closed ${matches.length} browser tab(s)`;
+          }
+        } else if (rawType === 'task') {
+          const matches = deleteAll
+            ? subTasks
+            : subTasks.filter(
+                (t) =>
+                  t.title.toLowerCase().includes(query) ||
+                  t.prompt.toLowerCase().includes(query)
+              );
+          if (matches.length > 0) {
+            const ids = new Set(matches.map((t) => t.id));
+            setSubTasks((prev) => prev.filter((t) => !ids.has(t.id)));
+            deletedCount = matches.length;
+            deletedSummary = `Deleted ${matches.length} task(s)`;
+          }
+        } else if (rawType === 'memory') {
+          const matches = deleteAll
+            ? memoriesRef.current
+            : memoriesRef.current.filter((m) => m.content.toLowerCase().includes(query));
+          if (matches.length > 0) {
+            const ids = new Set(matches.map((m) => m.id));
+            setMemories((prev) => prev.filter((m) => !ids.has(m.id)));
+            if (authUserRef.current?.emailVerified) {
+              for (const m of matches) {
+                queueMemoryDelete(authUserRef.current.uid, m.id);
+              }
+            }
+            deletedCount = matches.length;
+            deletedSummary = `Deleted ${matches.length} memory item(s)`;
+          }
+        } else {
+          // file, folder, note, or any
+          const matches = files.filter((f) => {
+            if (rawType === 'folder' && f.type !== 'folder') return false;
+            if ((rawType === 'file' || rawType === 'note') && f.type !== 'file') return false;
+            if (deleteAll) return true;
+            return (
+              f.name.toLowerCase().includes(query) ||
+              (f.content || '').toLowerCase().includes(query)
+            );
+          });
+          if (matches.length > 0) {
+            const ids = new Set(matches.map((f) => f.id));
+            setFiles((prev) =>
+              prev.filter((f) => !ids.has(f.id) && !(f.parentId && ids.has(f.parentId)))
+            );
+            deletedCount = matches.length;
+            deletedSummary = `Deleted ${matches.map((m) => m.name).slice(0, 3).join(', ')}`;
+          } else if (rawType === 'any') {
+            const taskMatches = subTasks.filter(
+              (t) =>
+                deleteAll ||
+                t.title.toLowerCase().includes(query) ||
+                t.prompt.toLowerCase().includes(query)
+            );
+            if (taskMatches.length > 0) {
+              const ids = new Set(taskMatches.map((t) => t.id));
+              setSubTasks((prev) => prev.filter((t) => !ids.has(t.id)));
+              deletedCount = taskMatches.length;
+              deletedSummary = `Deleted ${taskMatches.length} task(s)`;
+            } else {
+              const memMatches = memoriesRef.current.filter(
+                (m) => deleteAll || m.content.toLowerCase().includes(query)
+              );
+              if (memMatches.length > 0) {
+                const ids = new Set(memMatches.map((m) => m.id));
+                setMemories((prev) => prev.filter((m) => !ids.has(m.id)));
+                if (authUserRef.current?.emailVerified) {
+                  for (const m of memMatches) {
+                    queueMemoryDelete(authUserRef.current.uid, m.id);
+                  }
+                }
+                deletedCount = memMatches.length;
+                deletedSummary = `Deleted ${memMatches.length} memory item(s)`;
+              }
+            }
+          }
+        }
+
+        appendLog(
+          'action',
+          'Delete',
+          deletedCount > 0 ? deletedSummary : `No matching ${rawType} found for "${args.query || ''}"`
+        );
+        return {
+          action: {
+            id: makeUniqueId('act'),
+            type: 'delete_item',
+            label: deletedCount > 0 ? deletedSummary : `Nothing matched "${args.query || rawType}"`,
+            detail:
+              deletedCount > 0
+                ? `Removed ${deletedCount} item(s) inside app`
+                : 'No matching item found',
+            timestamp: now,
+          },
+          toolResult: {
+            status: deletedCount > 0 ? 'deleted' : 'not_found',
+            deletedCount,
+            itemType: rawType,
+          },
+        };
+      }
+
+      if (name === 'manage_app_window') {
+        const target = String(args.target || 'browser').toLowerCase();
+        const rawAction = String(args.action || 'open').toLowerCase();
+        const winAction: 'maximize' | 'minimize' | 'restore' | 'open' | 'close' = [
+          'maximize',
+          'minimize',
+          'restore',
+          'open',
+          'close',
+        ].includes(rawAction)
+          ? (rawAction as 'maximize' | 'minimize' | 'restore' | 'open' | 'close')
+          : 'open';
+        const tabArg = args.tab ? String(args.tab).toLowerCase() : '';
+        const nextWinState: WindowState =
+          winAction === 'maximize'
+            ? 'maximized'
+            : winAction === 'minimize'
+              ? 'minimized'
+              : 'normal';
+
+        if (target === 'all') {
+          if (winAction === 'close') {
+            setBrowserOpen(false);
+            setStudioOpen(false);
+            setActiveCircuitPanel(null);
+          } else {
+            setWorldPanelWindowState(nextWinState);
+            setVisualHubWindowState(nextWinState);
+            setTasksPanelWindowState(nextWinState);
+            setChatPanelWindowState(nextWinState);
+            if (browserOpen) setBrowserWindowState(nextWinState);
+            if (studioOpen) setStudioWindowState(nextWinState);
+            if (activeCircuitPanel) setCircuitModalWindowState(nextWinState);
+          }
+        } else if (target === 'browser') {
+          if (winAction === 'close') {
+            setBrowserOpen(false);
+          } else {
+            setBrowserOpen(true);
+            setBrowserWindowState(nextWinState);
+          }
+        } else if (target === 'visual_hub') {
+          setVisualHubWindowState(winAction === 'close' ? 'minimized' : nextWinState);
+        } else if (target === 'chat_panel') {
+          setChatPanelWindowState(winAction === 'close' ? 'minimized' : nextWinState);
+          if (['chats', 'logs', 'notes', 'tasks', 'vox', 'emotions', 'mood-graph'].includes(tabArg)) {
+            setChatPanelTab(tabArg as RightPanelTab);
+          }
+        } else if (target === 'world_panel') {
+          setWorldPanelWindowState(winAction === 'close' ? 'minimized' : nextWinState);
+        } else if (target === 'tasks_panel') {
+          setTasksPanelWindowState(winAction === 'close' ? 'minimized' : nextWinState);
+        } else if (
+          target === 'memory' ||
+          target === 'skills' ||
+          target === 'character' ||
+          target === 'setting' ||
+          target === 'devices'
+        ) {
+          if (winAction === 'close') {
+            setActiveCircuitPanel(null);
+          } else {
+            setActiveCircuitPanel(target as CircuitPanelId);
+            setCircuitModalWindowState(nextWinState);
+          }
+        } else if (target === 'studio') {
+          if (winAction === 'close') {
+            setStudioOpen(false);
+          } else {
+            setStudioOpen(true);
+            setStudioWindowState(nextWinState);
+            const normalizedStudioTab =
+              tabArg === '3d' ? 'scenes3d' : tabArg === 'arcade' ? 'game' : tabArg;
+            if (['image', 'video', 'music', 'scenes3d', 'maps', 'game'].includes(normalizedStudioTab)) {
+              setStudioTab(normalizedStudioTab as StudioTab);
+            }
+          }
+        } else if (target === 'notch') {
+          setNotchMode(winAction === 'open' || winAction === 'minimize');
+        } else if (target === 'app') {
+          if (winAction === 'maximize') {
+            setNotchMode(false);
+            setWorldPanelWindowState('normal');
+            setVisualHubWindowState('normal');
+            setTasksPanelWindowState('normal');
+            setChatPanelWindowState('normal');
+            try {
+              if (typeof document !== 'undefined' && !document.fullscreenElement) {
+                void document.documentElement.requestFullscreen?.().catch(() => {});
+              }
+            } catch {
+              // ignore fullscreen block in iframe
+            }
+          } else if (winAction === 'minimize') {
+            setNotchMode(true);
+            if (browserOpen) setBrowserWindowState('minimized');
+            if (studioOpen) setStudioWindowState('minimized');
+            if (activeCircuitPanel) setCircuitModalWindowState('minimized');
+          } else {
+            setNotchMode(false);
+            setWorldPanelWindowState('normal');
+            setVisualHubWindowState('normal');
+            setTasksPanelWindowState('normal');
+            setChatPanelWindowState('normal');
+            if (browserOpen) setBrowserWindowState('normal');
+            if (studioOpen) setStudioWindowState('normal');
+            if (activeCircuitPanel) setCircuitModalWindowState('normal');
+            try {
+              if (typeof document !== 'undefined' && document.fullscreenElement) {
+                void document.exitFullscreen?.().catch(() => {});
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const labelText = `${winAction.charAt(0).toUpperCase() + winAction.slice(1)}d ${target.replace('_', ' ')}`;
+        appendLog('action', 'Window', labelText);
+        return {
+          action: {
+            id: makeUniqueId('act'),
+            type: 'window_control',
+            label: labelText,
+            detail: `Applied ${winAction} to ${target}`,
+            timestamp: now,
+          },
+          toolResult: { status: 'updated', target, action: winAction },
         };
       }
 
@@ -1987,6 +3544,23 @@ export default function App() {
       }
 
       if (name === 'save_memory') {
+        if (activeSpeakerRef.current.type === 'guest') {
+          appendLog(
+            'info',
+            'Memory Shield',
+            `Blocked memory write during ${activeSpeakerRef.current.name}'s guest turn.`
+          );
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'save_memory',
+              label: 'Owner memory protected',
+              detail: `Skipped saving during ${activeSpeakerRef.current.name}'s guest conversation`,
+              timestamp: now,
+            },
+            toolResult: { status: 'protected_guest_mode' },
+          };
+        }
         if (settings.memoryPaused) {
           return {
             action: {
@@ -2021,6 +3595,18 @@ export default function App() {
       }
 
       if (name === 'delete_memory') {
+        if (activeSpeakerRef.current.type === 'guest') {
+          return {
+            action: {
+              id: makeUniqueId('act'),
+              type: 'save_memory',
+              label: 'Owner memory protected',
+              detail: 'Guest cannot erase owner memories',
+              timestamp: now,
+            },
+            toolResult: { status: 'protected_guest_mode' },
+          };
+        }
         const q = String(args.query || '').trim().toLowerCase();
         if (!q) {
           return {
@@ -2182,7 +3768,12 @@ export default function App() {
       };
     },
     [
+      activeBrowserTabId,
+      activeCircuitPanel,
+      activePersona.name,
       appendLog,
+      browserOpen,
+      browserTabs,
       files,
       generateVisualHubDiagram,
       refreshSystemStats,
@@ -2192,6 +3783,8 @@ export default function App() {
       settings.homeAssistantUrl,
       settings.memoryPaused,
       smartEntities,
+      studioOpen,
+      subTasks,
       openBrowserUrl,
       playYouTubeInNovaBrowser,
       switchPersonality,
@@ -2328,6 +3921,19 @@ export default function App() {
         }
       }
 
+      let turnSpeaker = activeSpeakerRef.current;
+      if (autoSpeakerDetectionRef.current && text) {
+        const textSpeaker = detectSpeakerFromText(
+          text,
+          settings.userName || 'Friend',
+          turnSpeaker
+        );
+        if (textSpeaker.explicitlySwitched) {
+          turnSpeaker = { type: textSpeaker.speakerType, name: textSpeaker.speakerName };
+          updateActiveSpeaker(turnSpeaker, textSpeaker.reason);
+        }
+      }
+
       // If Live Voice is active and connected, route plain text commands through the live session!
       if (
         liveConnected &&
@@ -2341,9 +3947,11 @@ export default function App() {
           role: 'user',
           text,
           timestamp: new Date().toISOString(),
+          speakerType: turnSpeaker.type,
+          speakerName: turnSpeaker.name,
         };
         setMessages((prev) => [...prev, userMsg]);
-        if (authUserRef.current?.emailVerified) {
+        if (authUserRef.current?.emailVerified && turnSpeaker.type === 'owner') {
           void saveChatToFirestore(authUserRef.current.uid, userMsg).catch(() => {});
         }
         wsRef.current.send(JSON.stringify({ type: 'text', text }));
@@ -2380,6 +3988,8 @@ export default function App() {
         if (directIntent) {
           lastLiveBrowserToolAtRef.current = Date.now();
           if (directIntent.kind === 'close') setBrowserOpen(false);
+          else if (directIntent.kind === 'control')
+            openBrowserUrl(directIntent.target || '', undefined, directIntent.action);
           else if (directIntent.kind === 'youtube') playYouTubeInNovaBrowser(directIntent.query || 'trending music');
           else if (directIntent.kind === 'home') openBrowserUrl('home');
           else openBrowserUrl(directIntent.target, 'query' in directIntent ? directIntent.query : undefined);
@@ -2410,30 +4020,99 @@ export default function App() {
       const attachedImg = uploadedImageBase64 || snapshot?.base64 || null;
       const attachedSrc = uploadedImageBase64 ? 'camera' : snapshot?.source || null;
 
+      const spokenAt = new Date().toISOString();
       const userMsg: ChatMessage = {
         id: makeUniqueId('usr'),
         role: 'user',
         text: text || 'Look at what is on my screen/camera right now.',
-        timestamp: new Date().toISOString(),
+        timestamp: spokenAt,
+        personaId: activePersonaIdRef.current,
+        speakerType: turnSpeaker.type,
+        speakerName: turnSpeaker.name,
         imagePreview: includeAwarenessSnapshot || uploadedImageBase64 ? attachedImg || undefined : undefined,
       };
+      lastUserUtteranceRef.current = userMsg.text;
       setMessages((prev) => [...prev, userMsg]);
-      if (authUserRef.current?.emailVerified) {
+      if (authUserRef.current?.emailVerified && turnSpeaker.type === 'owner') {
         void saveChatToFirestore(authUserRef.current.uid, userMsg).catch(() => {});
       }
 
+      chatStreamAbortRef.current?.abort();
+      if (chatStreamTimerRef.current !== null) {
+        window.clearInterval(chatStreamTimerRef.current);
+        chatStreamTimerRef.current = null;
+      }
+      const streamAbortController = new AbortController();
+      chatStreamAbortRef.current = streamAbortController;
+      const streamingMsgId = makeUniqueId('ast');
+      let placeholderInserted = false;
+
       try {
         const stats = systemStats || (await refreshSystemStats());
+        const scopedSlice = messages
+          .slice(personaContextFloorRef.current)
+          .filter((m) => !m.personaId || m.personaId === activePersonaIdRef.current);
+        const scopedHistory = scopedSlice
+          .slice(-14)
+          .map((m) => ({
+            role: m.role === 'user' ? 'user' : 'assistant',
+            text: m.text,
+            speakerName: m.speakerName || (m.speakerType === 'guest' ? 'Guest' : settings.userName || 'Friend'),
+            speakerType: m.speakerType || 'owner',
+            timestamp: m.timestamp,
+          }));
+        const ownerRecentHistory = scopedSlice
+          .filter((m) => m.speakerType !== 'guest')
+          .slice(-8)
+          .map((m) => ({
+            role: m.role === 'user' ? 'user' : 'assistant',
+            text: m.text,
+            timestamp: m.timestamp,
+          }));
+        const speakerTimeline = [...scopedSlice.filter((m) => m.role === 'user'), userMsg]
+          .slice(-12)
+          .map((m) => ({
+            speakerName:
+              m.speakerName || (m.speakerType === 'guest' ? 'Guest' : settings.userName || 'Friend'),
+            speakerType: (m.speakerType || 'owner') as SpeakerType,
+            timestamp: m.timestamp,
+            summary: m.text.slice(0, 120),
+          }));
+        const activeEmotionSettings = emotionSettingsRef.current;
+        const preTurnEmotion =
+          activePersonaIdRef.current === 'gf'
+            ? evaluateEmotionalTurn({
+                prevState: emotionalStateRef.current,
+                userMessage: userMsg.text,
+                settings: activeEmotionSettings,
+                memories: emotionalMemories,
+                speakerType: turnSpeaker.type,
+              })
+            : emotionalStateRef.current;
+        if (activePersonaIdRef.current === 'gf') {
+          emotionalStateRef.current = preTurnEmotion;
+          setEmotionalState(preTurnEmotion);
+        }
+
         const res = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+          },
+          signal: streamAbortController.signal,
           body: JSON.stringify({
             appName: effectiveAppName,
             message: userMsg.text,
-            history: messages.slice(-14).map((m) => ({
-              role: m.role === 'user' ? 'user' : 'assistant',
-              text: m.text,
-            })),
+            history: scopedHistory,
+            ownerRecentHistory,
+            currentSpeaker: {
+              type: turnSpeaker.type,
+              name: turnSpeaker.name,
+              spokenAt,
+            },
+            speakerTimeline,
+            personaId: activePersonaIdRef.current,
             persona: {
               name: activePersona.name,
               role: activePersona.role,
@@ -2451,11 +4130,155 @@ export default function App() {
             pcStats: stats as unknown as Record<string, string | number | boolean>,
             openApps: apps.filter((a) => a.isOpen).map((a) => a.name),
             workspaceFiles: files.map((f) => `${f.type === 'folder' ? '[Folder]' : '[File]'} ${f.name}`),
+            emotionalState: activePersonaIdRef.current === 'gf' ? preTurnEmotion : null,
+            emotionSettings: activeEmotionSettings,
+            emotionalMemories:
+              activePersonaIdRef.current === 'gf' &&
+              activeEmotionSettings.emotionalMemoryEnabled &&
+              turnSpeaker.type === 'owner'
+                ? emotionalMemories.slice(0, 12)
+                : [],
+            stream: true,
           }),
         });
 
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Chat request failed');
+        let data: {
+          reply: string;
+          toolCalls?: Array<{ name: string; args?: Record<string, unknown> }>;
+          sources?: GroundingSource[];
+          audioBase64?: string;
+        };
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let sseFrameBuffer = '';
+          let pendingTextBuffer = '';
+          let revealedText = '';
+          let donePayload: typeof data | null = null;
+          let streamError: string | null = null;
+
+          const ensureStreamingPlaceholder = () => {
+            if (placeholderInserted) return;
+            placeholderInserted = true;
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: streamingMsgId,
+                role: 'assistant',
+                text: '',
+                timestamp: new Date().toISOString(),
+                personaId: activePersonaIdRef.current,
+                isStreaming: true,
+              },
+            ]);
+          };
+
+          ensureStreamingPlaceholder();
+
+          const flushBufferStep = () => {
+            if (!pendingTextBuffer) return;
+            const targetLen =
+              pendingTextBuffer.length > 96
+                ? Math.ceil(pendingTextBuffer.length / 4)
+                : pendingTextBuffer.length > 32
+                  ? 6
+                  : pendingTextBuffer.length > 10
+                    ? 3
+                    : 2;
+            let cut = Math.min(pendingTextBuffer.length, targetLen);
+            // Avoid splitting UTF-16 surrogate pairs
+            if (cut > 0 && cut < pendingTextBuffer.length) {
+              const code = pendingTextBuffer.charCodeAt(cut - 1);
+              if (code >= 0xd800 && code <= 0xdbff) {
+                cut += 1;
+              }
+            }
+            const nextSlice = pendingTextBuffer.slice(0, cut);
+            pendingTextBuffer = pendingTextBuffer.slice(cut);
+            revealedText += nextSlice;
+            const snapshotText = revealedText;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamingMsgId ? { ...m, text: snapshotText, isStreaming: true } : m
+              )
+            );
+          };
+
+          chatStreamTimerRef.current = window.setInterval(flushBufferStep, 20);
+
+          const processSseFrame = (rawFrame: string) => {
+            const lines = rawFrame.split(/\r?\n/);
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length === 0) return;
+            const rawJson = dataLines.join('\n');
+            try {
+              const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+              if (eventName === 'delta' && typeof parsed.text === 'string') {
+                pendingTextBuffer += parsed.text;
+              } else if (eventName === 'done') {
+                donePayload = parsed as unknown as typeof data;
+              } else if (eventName === 'error') {
+                streamError =
+                  typeof parsed.error === 'string' ? parsed.error : 'Streaming chat failed';
+              }
+            } catch {
+              // ignore malformed SSE JSON frame
+            }
+          };
+
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              sseFrameBuffer += decoder.decode(value, { stream: true });
+              const frames = sseFrameBuffer.split(/\r?\n\r?\n/);
+              sseFrameBuffer = frames.pop() || '';
+              for (const frame of frames) {
+                if (frame.trim()) processSseFrame(frame);
+              }
+              if (streamError) {
+                throw new Error(streamError);
+              }
+            }
+            sseFrameBuffer += decoder.decode();
+            if (sseFrameBuffer.trim()) {
+              processSseFrame(sseFrameBuffer);
+            }
+            if (streamError) {
+              throw new Error(streamError);
+            }
+          } finally {
+            if (chatStreamTimerRef.current !== null) {
+              window.clearInterval(chatStreamTimerRef.current);
+              chatStreamTimerRef.current = null;
+            }
+          }
+
+          if (pendingTextBuffer) {
+            revealedText += pendingTextBuffer;
+            pendingTextBuffer = '';
+          }
+
+          data = donePayload || {
+            reply: revealedText.trim() || (activePersonaIdRef.current === 'jarvis' ? 'Ready.' : 'বলো, শুনছি।'),
+            toolCalls: [],
+            sources: [],
+          };
+        } else {
+          const jsonPayload = await res.json();
+          if (!res.ok) throw new Error(jsonPayload.error || 'Chat request failed');
+          data = jsonPayload;
+        }
 
         const executedActions: ExecutedAction[] = [];
         for (const call of data.toolCalls || []) {
@@ -2475,6 +4298,15 @@ export default function App() {
           if (directIntent) {
             if (directIntent.kind === 'close') {
               setBrowserOpen(false);
+            } else if (directIntent.kind === 'control') {
+              openBrowserUrl(directIntent.target || '', undefined, directIntent.action);
+              executedActions.push({
+                id: makeUniqueId('act'),
+                type: 'browser_navigate',
+                label: `Browser: ${directIntent.action.replace(/_/g, ' ')}`,
+                detail: 'Applied to active browser tab',
+                timestamp: new Date().toISOString(),
+              });
             } else if (directIntent.kind === 'youtube') {
               const q = directIntent.query || 'trending music';
               playYouTubeInNovaBrowser(q);
@@ -2519,21 +4351,46 @@ export default function App() {
           void generateVisualHubDiagram(userMsg.text, 'Explain', false);
         }
 
+        if (activePersonaIdRef.current === 'gf') {
+          const postTurnEmotion = evaluateEmotionalTurn({
+            prevState: emotionalStateRef.current,
+            userMessage: userMsg.text,
+            assistantReply: data.reply,
+            settings: emotionSettingsRef.current,
+            memories: emotionalMemories,
+            speakerType: turnSpeaker.type,
+          });
+          emotionalStateRef.current = postTurnEmotion;
+          setEmotionalState(postTurnEmotion);
+        }
+
         const assistantMsg: ChatMessage = {
-          id: makeUniqueId('ast'),
+          id: streamingMsgId,
           role: 'assistant',
           text: data.reply,
           timestamp: new Date().toISOString(),
+          personaId: activePersonaIdRef.current,
+          speakerType: turnSpeaker.type,
+          speakerName: turnSpeaker.name,
           sources: data.sources || [],
           actions: executedActions,
+          isStreaming: false,
         };
-        setMessages((prev) => [...prev, assistantMsg]);
-        if (authUserRef.current?.emailVerified) {
+        setMessages((prev) =>
+          placeholderInserted
+            ? prev.map((m) => (m.id === streamingMsgId ? assistantMsg : m))
+            : [...prev, assistantMsg]
+        );
+        if (authUserRef.current?.emailVerified && turnSpeaker.type === 'owner') {
           void saveChatToFirestore(authUserRef.current.uid, assistantMsg).catch(() => {});
         }
 
         if (settings.voiceOutputEnabled) {
-          const switched = executedActions.find((a) => a.type === 'switch_personality');
+          const switched = executedActions.find(
+            (a) =>
+              a.type === 'switch_personality' &&
+              a.label.startsWith('Switched to ')
+          );
           const switchedMode: PersonaId | undefined = switched
             ? switched.label.toLowerCase().includes('jarvis')
               ? 'jarvis'
@@ -2544,29 +4401,51 @@ export default function App() {
               ? 'Charon'
               : 'Kore'
             : undefined;
-          await speakText(data.reply, overrideVoice, data.audioBase64, switchedMode);
+          setIsSending(false);
+          void speakText(data.reply, overrideVoice, data.audioBase64, switchedMode);
         } else {
           setCompanionState('standby');
         }
       } catch (err) {
+        if (chatStreamTimerRef.current !== null) {
+          window.clearInterval(chatStreamTimerRef.current);
+          chatStreamTimerRef.current = null;
+        }
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setMessages((prev) =>
+            prev
+              .map((m) => (m.id === streamingMsgId ? { ...m, isStreaming: false } : m))
+              .filter((m) => !(m.id === streamingMsgId && !m.text.trim()))
+          );
+          return;
+        }
         const msg = err instanceof Error ? err.message : `Unable to reach ${effectiveAppName} server.`;
         setErrorBanner(msg);
         appendLog('error', activePersona.name, msg);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: makeUniqueId('err'),
-            role: 'assistant',
-            text: msg,
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        setMessages((prev) => {
+          const cleaned = placeholderInserted
+            ? prev.filter((m) => !(m.id === streamingMsgId && !m.text.trim()))
+            : prev;
+          return [
+            ...cleaned.map((m) => (m.id === streamingMsgId ? { ...m, isStreaming: false } : m)),
+            {
+              id: makeUniqueId('err'),
+              role: 'assistant',
+              text: msg,
+              timestamp: new Date().toISOString(),
+            },
+          ];
+        });
         if (settings.voiceOutputEnabled) {
-          await speakText(msg);
+          setIsSending(false);
+          void speakText(msg);
         } else {
           setCompanionState('standby');
         }
       } finally {
+        if (chatStreamAbortRef.current === streamAbortController) {
+          chatStreamAbortRef.current = null;
+        }
         setIsSending(false);
       }
     },
@@ -2609,9 +4488,10 @@ export default function App() {
   // Stop Live Voice Session
   const stopLiveVoice = useCallback(() => {
     liveAttemptIdRef.current += 1;
+    resetLiveJarvisPipeline();
     // Commit any unfinished live transcripts into permanent chat history before closing
-    const remIn = liveInAccRef.current.trim();
-    const remOut = liveOutAccRef.current.trim();
+    const remIn = normalizeLiveTranscript(liveInAccRef.current);
+    const remOut = normalizeLiveTranscript(liveOutAccRef.current);
     if (remIn || remOut) {
       setMessages((prev) => {
         const additions: ChatMessage[] = [];
@@ -2693,7 +4573,7 @@ export default function App() {
     setLiveOutputTranscript('');
     setAudioLevel(0);
     setCompanionState('standby');
-  }, []);
+  }, [resetLiveJarvisPipeline]);
 
   // Universal WebAudio WAV Recorder -> Gemini Transcribe fallback (works in any browser / iframe)
   const startWavMicCapture = useCallback(async () => {
@@ -2758,6 +4638,40 @@ export default function App() {
         setCompanionState('thinking');
         setLiveInputTranscript('Transcribing your voice...');
         try {
+          // Acoustic voiceprint check before transcription when owner voiceprint is enrolled
+          if (voicePrintRef.current && autoSpeakerDetectionRef.current) {
+            let totalLen = 0;
+            for (const c of chunks) totalLen += c.length;
+            const merged = new Float32Array(totalLen);
+            let off = 0;
+            for (const c of chunks) {
+              merged.set(c, off);
+              off += c.length;
+            }
+            const resampled16k = downsampleFloat32To16k(merged, ctx.sampleRate);
+            const candidatePrint = extractVoicePrintFromSamples(resampled16k);
+            if (candidatePrint) {
+              const match = matchVoicePrint(voicePrintRef.current, candidatePrint);
+              if (!match.isOwner && match.confidence >= 56) {
+                updateActiveSpeaker(
+                  {
+                    type: 'guest',
+                    name:
+                      activeSpeakerRef.current.type === 'guest'
+                        ? activeSpeakerRef.current.name
+                        : 'Guest',
+                  },
+                  `Voiceprint mismatch (${match.confidence}% other speaker)`
+                );
+              } else if (match.isOwner && match.confidence >= 62 && activeSpeakerRef.current.type === 'guest') {
+                updateActiveSpeaker(
+                  { type: 'owner', name: userNameRef.current || 'Friend' },
+                  `Voiceprint matched owner (${match.confidence}%)`
+                );
+              }
+            }
+          }
+
           const { wavBase64, pcm16kBase64 } = encodeFloatChunksTo16kWavAndPcm(
             chunks,
             ctx.sampleRate
@@ -2915,7 +4829,11 @@ export default function App() {
               if (stripped) {
                 void sendCommand(stripped);
               } else {
-                void speakText(`Yes ${settings.userName}? I am listening.`);
+                void speakText(
+                  activePersonaIdRef.current === 'gf'
+                    ? 'হ্যাঁ, বলো? আমি শুনছি।'
+                    : `Yes ${settings.userName}? I am listening.`
+                );
                 window.setTimeout(() => startSpeechInput(false, false), 900);
               }
               return;
@@ -3003,9 +4921,9 @@ export default function App() {
       }
     }
 
-    const chosenId = overridePersonaId || activePersonaId;
+    const chosenId = overridePersonaId || activePersonaIdRef.current;
     const basePersona = personas.find((p) => p.id === chosenId) || activePersona;
-    const customName = settings.mainAiCustomName.trim();
+    const customName = chosenId === 'gf' ? settings.mainAiCustomName.trim() : '';
     const targetPersona = customName ? { ...basePersona, name: customName } : basePersona;
 
     // Warm up BOTH 24kHz playback and 16kHz capture AudioContexts synchronously inside the click gesture
@@ -3101,18 +5019,168 @@ export default function App() {
 
       liveInAccRef.current = '';
       liveOutAccRef.current = '';
+      resetLiveJarvisPipeline();
+
+      const enqueueJarvisLiveSegment = (rawSegment: string) => {
+        const cleanSeg = normalizeLiveTranscript(rawSegment);
+        if (!cleanSeg) return;
+
+        const segLang = resolveSpokenLanguage(cleanSeg, 'jarvis');
+        const seq = liveJarvisSessionSeqRef.current;
+        const ac = new AbortController();
+        liveJarvisAbortControllersRef.current.add(ac);
+        liveJarvisPendingSegmentsRef.current += 1;
+
+        const ttsStart = performance.now();
+        const fetchPromise = fetch('/api/tts/jarvis', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: cleanSeg,
+            mode: 'jarvis',
+            language: segLang,
+            voiceId: jarvisVoiceIdRef.current.trim() || DEFAULT_JARVIS_VOICE_ID,
+          }),
+          signal: ac.signal,
+        })
+          .then(async (res) => {
+            const clientLatencyMs = Math.max(1, Math.round(performance.now() - ttsStart));
+            const data = (await res.json()) as {
+              audioBase64?: string;
+              mimeType?: string;
+              voiceLabel?: string;
+              cached?: boolean;
+              telemetry?: {
+                event?: JarvisTtsTelemetryEvent;
+                summary?: JarvisTtsTelemetrySummary;
+              };
+            };
+            return { ok: res.ok, clientLatencyMs, data };
+          })
+          .catch(() => null)
+          .finally(() => {
+            liveJarvisAbortControllersRef.current.delete(ac);
+          });
+
+        liveJarvisPlayChainRef.current = liveJarvisPlayChainRef.current.then(async () => {
+          try {
+            const fetched = await fetchPromise;
+            if (liveJarvisSessionSeqRef.current !== seq || wsRef.current !== ws) {
+              return;
+            }
+            if (fetched?.data?.telemetry?.summary) {
+              const telSummary = fetched.data.telemetry.summary;
+              const telEvent = fetched.data.telemetry.event;
+              setJarvisTelemetry((prev) => ({
+                summary: telSummary,
+                events: telEvent
+                  ? [telEvent, ...(prev?.events || []).filter((e) => e.id !== telEvent.id)].slice(0, 25)
+                  : prev?.events || [],
+              }));
+            }
+
+            if (fetched?.ok && fetched.data.audioBase64) {
+              const backendLatency =
+                fetched.data.telemetry?.event?.latencyMs ??
+                fetched.data.telemetry?.summary?.lastLatencyMs ??
+                fetched.clientLatencyMs;
+              notifyLanguageSwitchIfChanged(segLang, true);
+              appendLog(
+                'info',
+                'JARVIS TTS · ElevenLabs',
+                `Live ${backendLatency}ms · ${fetched.data.cached ? 'LRU Cache HIT' : 'Flash Stream'}`
+              );
+              setCompanionState('speaking');
+              setJarvisElevenLabsSpeaking(true);
+              if (speechPulseRef.current) {
+                window.clearInterval(speechPulseRef.current);
+              }
+              speechPulseRef.current = window.setInterval(() => {
+                const amp = getSharedTtsAmplitude();
+                setAudioLevel(amp > 0.02 ? amp : 0.16);
+              }, 55);
+
+              await new Promise<void>((resolvePlay) => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  resolvePlay();
+                };
+                void playWavBase64(fetched.data.audioBase64!, finish, {
+                  speed: settings.voiceSpeed,
+                  pitch: 1.0,
+                }).then((played) => {
+                  if (!played) {
+                    if (speechPulseRef.current) {
+                      window.clearInterval(speechPulseRef.current);
+                      speechPulseRef.current = null;
+                    }
+                    const audio = new Audio(
+                      `data:${fetched.data.mimeType || 'audio/mpeg'};base64,${fetched.data.audioBase64}`
+                    );
+                    audio.playbackRate = Math.min(1.6, Math.max(0.65, settings.voiceSpeed || 1));
+                    ttsAudioRef.current = audio;
+                    audio.onended = finish;
+                    audio.onerror = finish;
+                    void audio.play().catch(finish);
+                  }
+                });
+              });
+            } else {
+              notifyLanguageSwitchIfChanged(segLang, true);
+              speakWithBrowserFallback(cleanSeg, 'jarvis');
+            }
+          } finally {
+            liveJarvisPendingSegmentsRef.current = Math.max(
+              0,
+              liveJarvisPendingSegmentsRef.current - 1
+            );
+            if (
+              liveJarvisPendingSegmentsRef.current === 0 &&
+              liveJarvisSessionSeqRef.current === seq
+            ) {
+              if (speechPulseRef.current) {
+                window.clearInterval(speechPulseRef.current);
+                speechPulseRef.current = null;
+              }
+              setJarvisElevenLabsSpeaking(false);
+              setAudioLevel(0);
+              setCompanionState(
+                liveConnectedRef.current ? (micMutedRef.current ? 'standby' : 'listening') : 'standby'
+              );
+            }
+          }
+        });
+      };
 
       const commitUserTranscriptIfAny = () => {
-        const cleanIn = liveInAccRef.current.trim();
+        const cleanIn = normalizeLiveTranscript(liveInAccRef.current);
         if (!cleanIn) return;
         liveInAccRef.current = '';
         setLiveInputTranscript('');
+        if (autoSpeakerDetectionRef.current) {
+          const detected = detectSpeakerFromText(
+            cleanIn,
+            userNameRef.current || 'Friend',
+            activeSpeakerRef.current
+          );
+          if (detected.explicitlySwitched) {
+            updateActiveSpeaker(
+              { type: detected.speakerType, name: detected.speakerName },
+              detected.reason
+            );
+          }
+        }
+        const turnSpeaker = activeSpeakerRef.current;
         recordVoiceCommand(cleanIn, 'live');
         if (Date.now() - lastLiveBrowserToolAtRef.current > 3500) {
           const directIntent = detectDirectBrowserIntent(cleanIn);
           if (directIntent) {
             lastLiveBrowserToolAtRef.current = Date.now();
             if (directIntent.kind === 'close') setBrowserOpen(false);
+            else if (directIntent.kind === 'control')
+              openBrowserUrl(directIntent.target || '', undefined, directIntent.action);
             else if (directIntent.kind === 'youtube') playYouTubeInNovaBrowser(directIntent.query || 'trending music');
             else if (directIntent.kind === 'home') openBrowserUrl('home');
             else openBrowserUrl(directIntent.target, 'query' in directIntent ? directIntent.query : undefined);
@@ -3125,6 +5193,8 @@ export default function App() {
             role: 'user',
             text: cleanIn,
             timestamp: new Date().toISOString(),
+            speakerType: turnSpeaker.type,
+            speakerName: turnSpeaker.name,
           },
         ]);
       };
@@ -3134,6 +5204,9 @@ export default function App() {
           ws.close(1000, 'stale_attempt');
           return;
         }
+        const liveScoped = messages
+          .slice(personaContextFloorRef.current)
+          .filter((m) => !m.personaId || m.personaId === chosenId);
         ws.send(
           JSON.stringify({
             type: 'start',
@@ -3149,10 +5222,47 @@ export default function App() {
             memoryPaused: settings.memoryPaused,
             openApps: apps.filter((a) => a.isOpen).map((a) => a.name),
             workspaceFiles: files.map((f) => f.name),
-            recentHistory: messages.slice(-8).map((m) => ({
-              role: m.role === 'user' ? 'user' : 'assistant',
-              text: String(m.text || '').slice(0, 300),
-            })),
+            currentSpeaker: {
+              type: activeSpeakerRef.current.type,
+              name: activeSpeakerRef.current.name,
+              spokenAt: new Date().toISOString(),
+            },
+            ownerRecentHistory: liveScoped
+              .filter((m) => m.speakerType !== 'guest')
+              .slice(-8)
+              .map((m) => ({
+                role: m.role === 'user' ? 'user' : 'assistant',
+                text: String(m.text || '').slice(0, 300),
+                timestamp: m.timestamp,
+              })),
+            speakerTimeline: liveScoped
+              .filter((m) => m.role === 'user')
+              .slice(-12)
+              .map((m) => ({
+                speakerName:
+                  m.speakerName || (m.speakerType === 'guest' ? 'Guest' : settings.userName || 'Friend'),
+                speakerType: (m.speakerType || 'owner') as SpeakerType,
+                timestamp: m.timestamp,
+                summary: String(m.text || '').slice(0, 120),
+              })),
+            recentHistory: liveScoped
+              .slice(-8)
+              .map((m) => ({
+                role: m.role === 'user' ? 'user' : 'assistant',
+                text: String(m.text || '').slice(0, 300),
+                speakerName:
+                  m.speakerName || (m.speakerType === 'guest' ? 'Guest' : settings.userName || 'Friend'),
+                speakerType: (m.speakerType || 'owner') as SpeakerType,
+                timestamp: m.timestamp,
+              })),
+            emotionalState: chosenId === 'gf' ? emotionalStateRef.current : null,
+            emotionSettings: emotionSettingsRef.current,
+            emotionalMemories:
+              chosenId === 'gf' &&
+              emotionSettingsRef.current.emotionalMemoryEnabled &&
+              activeSpeakerRef.current.type === 'owner'
+                ? emotionalMemories.slice(0, 12)
+                : [],
           })
         );
       };
@@ -3245,6 +5355,39 @@ export default function App() {
 
                 const base64Pcm = floatTo16BitPcmBase64(resampled);
                 ws.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
+
+                // Real-time continuous acoustic voiceprint check during Live Voice
+                if (voicePrintRef.current && autoSpeakerDetectionRef.current && level > 0.045) {
+                  liveVoiceBurstChunksRef.current.push(new Float32Array(resampled));
+                  const now = Date.now();
+                  let sampleCount = 0;
+                  for (const chunk of liveVoiceBurstChunksRef.current) sampleCount += chunk.length;
+                  if (sampleCount >= 22000 && now - liveLastVoiceCheckAtRef.current > 3500) {
+                    liveLastVoiceCheckAtRef.current = now;
+                    const burst = new Float32Array(sampleCount);
+                    let pos = 0;
+                    for (const chunk of liveVoiceBurstChunksRef.current) {
+                      burst.set(chunk, pos);
+                      pos += chunk.length;
+                    }
+                    liveVoiceBurstChunksRef.current = [];
+                    const candidate = extractVoicePrintFromSamples(burst);
+                    if (candidate) {
+                      const match = matchVoicePrint(voicePrintRef.current, candidate);
+                      if (!match.isOwner && match.confidence >= 58 && activeSpeakerRef.current.type !== 'guest') {
+                        updateActiveSpeaker(
+                          { type: 'guest', name: 'Guest' },
+                          `Live voiceprint mismatch (${match.confidence}%)`
+                        );
+                      } else if (match.isOwner && match.confidence >= 65 && activeSpeakerRef.current.type === 'guest') {
+                        updateActiveSpeaker(
+                          { type: 'owner', name: userNameRef.current || 'Friend' },
+                          `Live voiceprint matched owner (${match.confidence}%)`
+                        );
+                      }
+                    }
+                  }
+                }
               };
             } catch {
               setMicMuted(true);
@@ -3283,14 +5426,19 @@ export default function App() {
         } else if (msg.type === 'input_transcript' && msg.text) {
           lastInteractionAtRef.current = Date.now();
           liveInAccRef.current += msg.text;
-          setLiveInputTranscript(liveInAccRef.current);
+          lastUserUtteranceRef.current = normalizeLiveTranscript(liveInAccRef.current);
+          setLiveInputTranscript(lastUserUtteranceRef.current);
           const hw = detectHardwareVoiceCommand(liveInAccRef.current);
           if (hw && lastHardwareTranscriptRef.current !== liveInAccRef.current.trim()) {
             lastHardwareTranscriptRef.current = liveInAccRef.current.trim();
             void applyHardwareControlRef.current(hw);
           }
           const sw = detectPersonaSwitchCommand(liveInAccRef.current);
-          if (sw && sw !== activePersonaId && lastPersonaTranscriptRef.current !== liveInAccRef.current.trim()) {
+          if (
+            sw &&
+            sw !== activePersonaIdRef.current &&
+            lastPersonaTranscriptRef.current !== liveInAccRef.current.trim()
+          ) {
             lastPersonaTranscriptRef.current = liveInAccRef.current.trim();
             switchPersonality(sw);
           }
@@ -3298,12 +5446,42 @@ export default function App() {
           commitUserTranscriptIfAny();
           lastInteractionAtRef.current = Date.now();
           liveOutAccRef.current += msg.text;
-          setLiveOutputTranscript(liveOutAccRef.current);
+          setLiveOutputTranscript(normalizeLiveTranscript(liveOutAccRef.current));
+
+          if (liveElevenLabsJarvisRef.current) {
+            while (true) {
+              const tail = liveOutAccRef.current.slice(liveJarvisFlushedLenRef.current);
+              const sentenceMatch = tail.match(/^([\s\S]{14,}?[.!?।\u0964]+)\s+/);
+              if (!sentenceMatch) break;
+              const sentence = sentenceMatch[1];
+              liveJarvisFlushedLenRef.current += sentenceMatch[0].length;
+              enqueueJarvisLiveSegment(sentence);
+            }
+          } else {
+            const outLang = resolveSpokenLanguage(liveOutAccRef.current, chosenId);
+            notifyLanguageSwitchIfChanged(outLang, true);
+          }
         } else if (msg.type === 'turn_complete') {
           commitUserTranscriptIfAny();
           lastInteractionAtRef.current = Date.now();
-          const finalized = liveOutAccRef.current.trim();
+          const finalized = normalizeLiveTranscript(liveOutAccRef.current);
+          const unqueuedTail = liveOutAccRef.current
+            .slice(liveJarvisFlushedLenRef.current)
+            .trim();
           if (finalized) {
+            const turnSpeaker = activeSpeakerRef.current;
+            if (chosenId === 'gf') {
+              const liveEmotion = evaluateEmotionalTurn({
+                prevState: emotionalStateRef.current,
+                userMessage: lastUserUtteranceRef.current,
+                assistantReply: finalized,
+                settings: emotionSettingsRef.current,
+                memories: emotionalMemories,
+                speakerType: turnSpeaker.type,
+              });
+              emotionalStateRef.current = liveEmotion;
+              setEmotionalState(liveEmotion);
+            }
             setMessages((prev) => [
               ...prev,
               {
@@ -3311,20 +5489,29 @@ export default function App() {
                 role: 'assistant',
                 text: finalized,
                 timestamp: new Date().toISOString(),
+                personaId: chosenId,
+                speakerType: turnSpeaker.type,
+                speakerName: turnSpeaker.name,
               },
             ]);
             if (liveElevenLabsJarvisRef.current) {
-              void speakText(finalized, undefined, undefined, 'jarvis');
+              if (unqueuedTail) {
+                enqueueJarvisLiveSegment(unqueuedTail);
+              } else if (liveJarvisPendingSegmentsRef.current === 0) {
+                setCompanionState(micMutedRef.current ? 'standby' : 'listening');
+              }
             }
-          } else if (liveElevenLabsJarvisRef.current) {
+          } else if (liveElevenLabsJarvisRef.current && liveJarvisPendingSegmentsRef.current === 0) {
             setCompanionState(micMutedRef.current ? 'standby' : 'listening');
           }
           liveOutAccRef.current = '';
+          liveJarvisFlushedLenRef.current = 0;
           setLiveOutputTranscript('');
         } else if (msg.type === 'tool_call' && msg.id && msg.name) {
           if (
             msg.name === 'browser_youtube_play' ||
             msg.name === 'browser_navigate' ||
+            msg.name === 'browser_control' ||
             msg.name === 'play_media'
           ) {
             lastLiveBrowserToolAtRef.current = Date.now();
@@ -3418,7 +5605,11 @@ export default function App() {
     settings.memoryPaused,
     settings.userName,
     settings.voiceOutputEnabled,
+    settings.voiceSpeed,
+    notifyLanguageSwitchIfChanged,
+    resetLiveJarvisPipeline,
     speakText,
+    speakWithBrowserFallback,
     startSpeechInput,
     stopLiveVoice,
     stopSpeaking,
@@ -3550,15 +5741,21 @@ export default function App() {
       wsRef.current.send(
         JSON.stringify({
           type: 'text',
-          text: snap
-            ? `[Live Camera Check-In] Briefly and naturally react to what you see on the camera in 1 warm sentence matching our current language (no repetitive greetings, no unnecessary name repetition, and only ask a question if it feels genuinely natural).`
-            : `[Live Check-In] Offer 1 warm, natural check-in sentence matching our current language without repeating greetings or forcing a question.`,
+          text:
+            activePersonaId === 'gf'
+              ? snap
+                ? `[Live Camera Check-In] Briefly and naturally react to what you see on the camera in 1 warm Bangla (বাংলা) sentence only (never English or Hindi, no repetitive greetings).`
+                : `[Live Check-In] Offer 1 warm, natural check-in sentence strictly in Bangla (বাংলা) without repeating greetings or forcing a question.`
+              : snap
+                ? `[Live Camera Check-In] Briefly and naturally react to what you see on the camera in 1 concise sentence matching our current language (Bangla, English, or Hindi; no repetitive greetings).`
+                : `[Live Check-In] Offer 1 concise check-in sentence matching our current language (Bangla, English, or Hindi) without repeating greetings.`,
         })
       );
     }, 8000);
 
     return () => window.clearInterval(timer);
   }, [
+    activePersonaId,
     captureAwarenessFrame,
     companionState,
     isLocked,
@@ -3596,7 +5793,11 @@ export default function App() {
             appName: effectiveAppName,
             imageBase64: snap?.base64 || undefined,
             source: snap?.source || undefined,
-            persona: { name: activePersona.name, systemPrompt: activePersona.systemPrompt },
+            persona: {
+              id: activePersona.id,
+              name: activePersona.name,
+              systemPrompt: activePersona.systemPrompt,
+            },
             userName: settings.userName,
             memories: memories.map((m) => ({ category: m.category, content: m.content })),
             recentMessages: messages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
@@ -4180,7 +6381,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen lg:h-screen lg:max-h-screen lg:overflow-hidden bg-[#04080D] text-[#F1F5F9] flex flex-col relative overflow-x-hidden">
+    <div className="min-h-[100dvh] lg:h-screen lg:max-h-screen lg:overflow-hidden overflow-y-auto bg-[#04080D] text-[#F1F5F9] flex flex-col relative overflow-x-hidden">
       <OfflineIndicator />
 
       {/* Subtle sci-fi ambient grid backdrop */}
@@ -4286,9 +6487,12 @@ export default function App() {
           setActiveCircuitPanel(null);
           setHeaderModal(null);
           setStudioOpen(false);
+          setWorkspaceLayout(DEFAULT_WORKSPACE_LAYOUT);
         }}
         onLockApp={() => setIsLocked(true)}
       />
+
+      <MagneticGridOverlay guide={snapGuide} />
 
       {/* Sticky Google Maps Demo Key Quota Exceeded Banner */}
       {mapsQuotaExceeded && (
@@ -4357,11 +6561,45 @@ export default function App() {
         </div>
       )}
 
-      {/* Main 3-Column Sci-Fi HUD Workspace (Strict 100vh Single-Screen Desktop Fit) */}
+      {/* Main 3-Column Sci-Fi HUD Workspace (Magnetic Grid Snapping + Dynamic Edge Resizing) */}
       {!notchMode ? (
-        <main className="relative z-10 flex-1 min-h-0 p-2.5 grid grid-cols-1 lg:grid-cols-12 gap-2.5 lg:overflow-hidden items-stretch">
-          {/* LEFT COLUMN: YOUR WORLD */}
-          <div className="lg:col-span-3 h-full min-h-0 flex flex-col order-3 lg:order-none overflow-hidden">
+        (() => {
+          const detachedMap = isDesktopLg ? workspaceLayout.detached : {};
+          const worldDetachedRect = worldPanelWindowState !== 'maximized' ? detachedMap.world : undefined;
+          const visualDetachedRect = visualHubWindowState !== 'maximized' ? detachedMap.visual : undefined;
+          const tasksDetachedRect = tasksPanelWindowState !== 'maximized' ? detachedMap.tasks : undefined;
+          const chatDetachedRect = chatPanelWindowState !== 'maximized' ? detachedMap.chat : undefined;
+
+          const isWorldDetached = Boolean(worldDetachedRect);
+          const isVisualDetached = Boolean(visualDetachedRect);
+          const isTasksDetached = Boolean(tasksDetachedRect);
+          const isChatDetached = Boolean(chatDetachedRect);
+          const bothBottomDetached = isVisualDetached && isTasksDetached;
+
+          const mainColsStyle = isDesktopLg
+            ? {
+                gridTemplateColumns: [
+                  !isWorldDetached ? `${workspaceLayout.leftWidthPct}%` : null,
+                  'minmax(0, 1fr)',
+                  !isChatDetached ? `${workspaceLayout.rightWidthPct}%` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+              }
+            : undefined;
+
+          const bottomRowStyle = isTabletMd
+            ? {
+                height: `${workspaceLayout.bottomRowHeightPct}%`,
+                flexShrink: 0,
+                gridTemplateColumns:
+                  !isVisualDetached && !isTasksDetached
+                    ? `${workspaceLayout.visualSplitPct}% minmax(0, 1fr)`
+                    : 'minmax(0, 1fr)',
+              }
+            : undefined;
+
+          const renderWorldPanel = (detached: boolean) => (
             <YourWorldPanel
               dailyPicks={dailyPicks}
               headlines={worldHeadlines}
@@ -4371,6 +6609,11 @@ export default function App() {
               autoLearnFromWorld={settings.autoLearnFromWorld}
               cameraAwareness={settings.cameraAwareness}
               cameraVideoRef={cameraVideoRef}
+              windowState={worldPanelWindowState}
+              onWindowStateChange={setWorldPanelWindowState}
+              isDetached={detached}
+              onDockWindow={() => dockWindow('world')}
+              onHeaderPointerDown={(e) => startPanelHeaderPointerDown('world', e)}
               onToggleCamera={() => void toggleCameraAwareness()}
               onObserveCamera={() =>
                 void sendCommand(
@@ -4388,99 +6631,73 @@ export default function App() {
                 void refreshWorldIntel();
                 void refreshDailyPicks();
               }}
-              onOpenMemory={() => setActiveCircuitPanel('memory')}
-              onOpenMediaSkill={() => setActiveCircuitPanel('skills')}
+              onOpenMemory={() => {
+                setCircuitModalWindowState('normal');
+                setActiveCircuitPanel('memory');
+              }}
+              onOpenMediaSkill={() => {
+                setCircuitModalWindowState('normal');
+                setActiveCircuitPanel('skills');
+              }}
               onTalkAbout={(topic) => void sendCommand(`Tell me more about: ${topic}`)}
               onLearnItem={(id, fact) => saveLearnedMemory('note', fact, id)}
             />
-          </div>
+          );
 
-          {/* CENTER COLUMN: Top-Pinned Compact Animation Stage + Bottom Visual Hub / Background Worker */}
-          <section className="lg:col-span-6 h-full min-h-0 order-1 lg:order-none flex flex-col gap-2.5 overflow-hidden">
-            {/* Top Stage: 4 Circuit Nodes + Compact Ethereal Companion Frame (Pinned at Very Top) */}
-            <div className="flex flex-col sm:flex-row items-center justify-center gap-0 px-1 shrink-0 relative z-30">
-              <CircuitMenu
-                activePanel={activeCircuitPanel}
-                onSelectPanel={(panel) => setActiveCircuitPanel(panel)}
-                entranceKey={hudEntranceEpoch}
-              />
-              <EtherealCompanion
-                persona={activePersona}
-                state={companionState}
-                audioLevel={audioLevel}
-                elevenLabsActive={jarvisElevenLabsSpeaking && activePersonaId === 'jarvis'}
-                liveConnected={liveConnected}
-                liveConnecting={liveConnecting}
-                micMuted={micMuted}
-                cameraAwareness={settings.cameraAwareness}
-                voiceOutputEnabled={settings.voiceOutputEnabled}
-                visualMode={settings.characterVisualMode}
-                onChangeVisualMode={(mode) => switchPersonality(mode === 'classic' ? 'jarvis' : 'gf')}
-                onToggleLive={() => void startLiveVoice()}
-                onToggleMicMute={() =>
-                  void applyHardwareControl(micMuted ? 'mic_on' : 'mic_off')
-                }
-                onToggleCamera={() => void toggleCameraAwareness()}
-                onToggleVoiceOutput={() => {
-                  unlockAudioPlayback();
-                  setSettings((s) => ({
-                    ...s,
-                    voiceOutputEnabled: !s.voiceOutputEnabled,
-                  }));
-                }}
-                onSpeakGreeting={() => {
-                  setSettings((s) => ({ ...s, voiceOutputEnabled: true }));
-                  void speakText(
-                    activePersonaId === 'jarvis'
-                      ? `JARVIS online, ${settings.userName}. Ready for your command.`
-                      : `Hey ${settings.userName}, bolo ki korte hobe?`
-                  );
-                }}
-                onInterruptOrStop={() => {
-                  if (liveConnected || liveConnectingRef.current) stopLiveVoice();
-                  else {
-                    stopSpeaking();
-                    setCompanionState('standby');
-                  }
-                }}
-                onOpenCharacterPanel={() => setActiveCircuitPanel('character')}
-                entranceKey={hudEntranceEpoch}
-              />
-            </div>
+          const renderVisualPanel = (detached: boolean) => (
+            <VisualHub
+              assistantName={activePersona.name}
+              diagram={visualDiagram}
+              loading={loadingVisual}
+              cameraAwareness={settings.cameraAwareness}
+              windowState={visualHubWindowState}
+              onWindowStateChange={setVisualHubWindowState}
+              isDetached={detached}
+              onDockWindow={() => dockWindow('visual')}
+              onHeaderPointerDown={(e) => startPanelHeaderPointerDown('visual', e)}
+              onRequestVisual={(topic, category) =>
+                void generateVisualHubDiagram(topic, category, true)
+              }
+              onClearVisual={() => setVisualDiagram(null)}
+              onToggleCamera={() => void toggleCameraAwareness()}
+              onAnalyzeGesture={() =>
+                void sendCommand(
+                  'Look closely at my hand gesture or what I am holding in the camera right now and respond.',
+                  true
+                )
+              }
+            />
+          );
 
-            {/* Bottom Stage: VISUAL HUB + BACKGROUND WORKER side-by-side */}
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 flex-1 min-h-0 overflow-hidden">
-              <div className="md:col-span-7 h-full min-h-0 flex flex-col overflow-hidden">
-                <VisualHub
-                  assistantName={activePersona.name}
-                  diagram={visualDiagram}
-                  loading={loadingVisual}
-                  cameraAwareness={settings.cameraAwareness}
-                  onRequestVisual={(topic, category) =>
-                    void generateVisualHubDiagram(topic, category, true)
-                  }
-                  onClearVisual={() => setVisualDiagram(null)}
-                  onToggleCamera={() => void toggleCameraAwareness()}
-                  onAnalyzeGesture={() =>
-                    void sendCommand(
-                      'Look closely at my hand gesture or what I am holding in the camera right now and respond.',
-                      true
-                    )
-                  }
-                />
-              </div>
+          const renderTasksPanel = (detached: boolean) => (
+            <SubAgentsPanel
+              tasks={subTasks}
+              windowState={tasksPanelWindowState}
+              onWindowStateChange={setTasksPanelWindowState}
+              isDetached={detached}
+              onDockWindow={() => dockWindow('tasks')}
+              onHeaderPointerDown={(e) => startPanelHeaderPointerDown('tasks', e)}
+            />
+          );
 
-              <div className="md:col-span-5 h-full min-h-0 flex flex-col overflow-hidden">
-                <SubAgentsPanel tasks={subTasks} />
-              </div>
-            </div>
-          </section>
-
-          {/* RIGHT COLUMN: CHATS | LOGS | NOTES | TASKS + Target Switcher */}
-          <div className="lg:col-span-3 h-full min-h-0 flex flex-col order-2 lg:order-none overflow-hidden">
+          const renderChatPanel = (detached: boolean) => (
             <RightVoicePanel
               persona={activePersona}
               userName={settings.userName}
+              windowState={chatPanelWindowState}
+              onWindowStateChange={setChatPanelWindowState}
+              isDetached={detached}
+              onDockWindow={() => dockWindow('chat')}
+              onHeaderPointerDown={(e) => startPanelHeaderPointerDown('chat', e)}
+              activeTab={chatPanelTab}
+              onTabChange={setChatPanelTab}
+              emotionalState={emotionalState}
+              emotionSettings={settings.emotionEngine || DEFAULT_EMOTION_ENGINE_SETTINGS}
+              activeSpeaker={activeSpeaker}
+              onChangeActiveSpeaker={(next) =>
+                updateActiveSpeaker(next, 'Manual speaker selection')
+              }
+              hasVoicePrint={Boolean(settings.voicePrint)}
               chatModelTier={(settings.chatModelTier || 'fast') as ChatModelTier}
               onChangeChatModelTier={(tier) =>
                 setSettings((s) => ({ ...s, chatModelTier: tier }))
@@ -4569,8 +6786,266 @@ export default function App() {
                 appendLog('info', 'Notes', `Saved note "${name}" to Vault.`);
               }}
             />
-          </div>
-        </main>
+          );
+
+          const renderTopAiStage = (compactMobile = false) => (
+            <div
+              className={
+                compactMobile
+                  ? 'shrink-0 flex flex-row items-center justify-center gap-1.5 sm:gap-1 px-0.5 py-0.5 relative z-30'
+                  : 'flex-1 min-h-[190px] flex flex-row items-center justify-center gap-0 px-1 relative z-30'
+              }
+            >
+              <CircuitMenu
+                activePanel={activeCircuitPanel}
+                onSelectPanel={(panel) => {
+                  setCircuitModalWindowState('normal');
+                  setActiveCircuitPanel(panel);
+                }}
+                entranceKey={hudEntranceEpoch}
+              />
+              <EtherealCompanion
+                persona={activePersona}
+                gfLabel={settings.mainAiCustomName.trim() || 'Maya'}
+                state={companionState}
+                audioLevel={audioLevel}
+                elevenLabsActive={jarvisElevenLabsSpeaking && activePersonaId === 'jarvis'}
+                liveConnected={liveConnected}
+                liveConnecting={liveConnecting}
+                micMuted={micMuted}
+                cameraAwareness={settings.cameraAwareness}
+                voiceOutputEnabled={settings.voiceOutputEnabled}
+                visualMode={settings.characterVisualMode}
+                onChangeVisualMode={(mode) => switchPersonality(mode === 'classic' ? 'jarvis' : 'gf')}
+                onToggleLive={() => void startLiveVoice()}
+                onToggleMicMute={() =>
+                  void applyHardwareControl(micMuted ? 'mic_on' : 'mic_off')
+                }
+                onToggleCamera={() => void toggleCameraAwareness()}
+                onToggleVoiceOutput={() => {
+                  unlockAudioPlayback();
+                  setSettings((s) => ({
+                    ...s,
+                    voiceOutputEnabled: !s.voiceOutputEnabled,
+                  }));
+                }}
+                onSpeakGreeting={() => {
+                  setSettings((s) => ({ ...s, voiceOutputEnabled: true }));
+                  void speakText(
+                    activePersonaId === 'jarvis'
+                      ? `जार्विस ऑनलाइन है, ${settings.userName}। बताइए, क्या आदेश है?`
+                      : `জান, তোমাকে অনেক মিস করছিলাম... মনটা কেমন আছে তোমার এখন?`
+                  );
+                }}
+                onInterruptOrStop={() => {
+                  if (liveConnected || liveConnectingRef.current) stopLiveVoice();
+                  else {
+                    stopSpeaking();
+                    setCompanionState('standby');
+                  }
+                }}
+                onOpenCharacterPanel={() => setActiveCircuitPanel('character')}
+                entranceKey={hudEntranceEpoch}
+              />
+            </div>
+          );
+
+          const detachedRenderers: Array<{
+            id: WorkspaceWindowId;
+            rect: FloatingWindowRect | undefined;
+            render: () => ReactNode;
+          }> = [
+            { id: 'world', rect: worldDetachedRect, render: () => renderWorldPanel(true) },
+            { id: 'visual', rect: visualDetachedRect, render: () => renderVisualPanel(true) },
+            { id: 'tasks', rect: tasksDetachedRect, render: () => renderTasksPanel(true) },
+            { id: 'chat', rect: chatDetachedRect, render: () => renderChatPanel(true) },
+          ];
+
+          if (!isDesktopLg) {
+            return (
+              <main
+                ref={mainWorkspaceRef}
+                className="relative z-10 flex-1 p-2.5 flex flex-col gap-2.5"
+              >
+                {/* 1. AI Card Stage pinned cleanly at the top on small screens */}
+                {renderTopAiStage(true)}
+
+                {/* 2. Chat Panel directly below the AI Card */}
+                <div
+                  ref={dockedChatRef}
+                  className={`relative flex flex-col overflow-hidden shrink-0 ${
+                    chatPanelWindowState === 'minimized'
+                      ? 'h-auto'
+                      : 'h-[calc(100dvh-285px)] min-h-[340px] max-h-[560px]'
+                  }`}
+                >
+                  {renderChatPanel(false)}
+                </div>
+
+                {/* 3. Visual Hub & Tasks below Chat */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div
+                    ref={dockedVisualRef}
+                    className={`relative flex flex-col overflow-hidden ${
+                      visualHubWindowState === 'minimized' ? 'h-auto' : 'h-[320px] min-h-0'
+                    }`}
+                  >
+                    {renderVisualPanel(false)}
+                  </div>
+                  <div
+                    ref={dockedTasksRef}
+                    className={`relative flex flex-col overflow-hidden ${
+                      tasksPanelWindowState === 'minimized' ? 'h-auto' : 'h-[320px] min-h-0'
+                    }`}
+                  >
+                    {renderTasksPanel(false)}
+                  </div>
+                </div>
+
+                {/* 4. Your World at the bottom */}
+                <div
+                  ref={dockedWorldRef}
+                  className={`relative flex flex-col overflow-hidden ${
+                    worldPanelWindowState === 'minimized' ? 'h-auto' : 'h-[380px] min-h-0'
+                  }`}
+                >
+                  {renderWorldPanel(false)}
+                </div>
+              </main>
+            );
+          }
+
+          return (
+            <>
+              <main
+                ref={mainWorkspaceRef}
+                style={mainColsStyle}
+                className="relative z-10 flex-1 min-h-0 p-2.5 grid grid-cols-1 gap-2.5 lg:overflow-hidden items-stretch"
+              >
+                {/* LEFT COLUMN: YOUR WORLD */}
+                {!isWorldDetached && (
+                  <div
+                    ref={dockedWorldRef}
+                    className="relative h-full min-h-0 flex flex-col order-3 lg:order-none overflow-hidden"
+                  >
+                    {renderWorldPanel(false)}
+                    <ResizeEdgeHandle
+                      direction="e"
+                      title="Resize Your World panel width"
+                      onStartResize={(_, e) => startDockedResize('left', e)}
+                    />
+                  </div>
+                )}
+
+                {/* CENTER COLUMN: Top-Pinned Compact Animation Stage + Bottom Visual Hub / Tasks */}
+                <section
+                  ref={centerColumnRef}
+                  className="h-full min-h-0 order-1 lg:order-none flex flex-col gap-2.5 overflow-hidden"
+                >
+                  {/* Top Stage: 4 Circuit Nodes + Compact Ethereal Companion Frame */}
+                  {renderTopAiStage(false)}
+
+                  {/* Bottom Stage: VISUAL HUB + TASKS side-by-side */}
+                  {!bothBottomDetached && (
+                    <div
+                      ref={centerBottomRef}
+                      style={bottomRowStyle}
+                      className={`grid grid-cols-1 gap-2.5 ${isTabletMd ? 'flex-none' : 'flex-1'} min-h-0 overflow-hidden`}
+                    >
+                      {!isVisualDetached && (
+                        <div
+                          ref={dockedVisualRef}
+                          className="relative h-full min-h-0 flex flex-col overflow-hidden"
+                        >
+                          {renderVisualPanel(false)}
+                          {isTabletMd && (
+                            <>
+                              <ResizeEdgeHandle
+                                direction="n"
+                                title="Resize Visual Hub height"
+                                onStartResize={(_, e) => startDockedResize('bottom_height', e)}
+                              />
+                              {!isTasksDetached && (
+                                <ResizeEdgeHandle
+                                  direction="e"
+                                  title="Resize Visual Hub / Tasks split"
+                                  onStartResize={(_, e) => startDockedResize('visual_split', e)}
+                                />
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {!isTasksDetached && (
+                        <div
+                          ref={dockedTasksRef}
+                          className="relative h-full min-h-0 flex flex-col overflow-hidden"
+                        >
+                          {renderTasksPanel(false)}
+                          {isTabletMd && (
+                            <>
+                              <ResizeEdgeHandle
+                                direction="n"
+                                title="Resize Tasks height"
+                                onStartResize={(_, e) => startDockedResize('bottom_height', e)}
+                              />
+                              {!isVisualDetached && (
+                                <ResizeEdgeHandle
+                                  direction="w"
+                                  title="Resize Tasks / Visual Hub split"
+                                  onStartResize={(_, e) => startDockedResize('visual_split', e)}
+                                />
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* RIGHT COLUMN: CHATS | LOGS | NOTES | TASKS + Target Switcher */}
+                {!isChatDetached && (
+                  <div
+                    ref={dockedChatRef}
+                    className="relative h-full min-h-0 flex flex-col order-2 lg:order-none overflow-hidden"
+                  >
+                    {renderChatPanel(false)}
+                    <ResizeEdgeHandle
+                      direction="w"
+                      title="Resize Chat panel width"
+                      onStartResize={(_, e) => startDockedResize('right', e)}
+                    />
+                  </div>
+                )}
+              </main>
+
+              {/* Detached Floating Windows (Magnetic Grid Snap + 8-Edge/Corner Resize Handles) */}
+              {detachedRenderers.map(({ id, rect, render }) =>
+                rect ? (
+                  <div
+                    key={id}
+                    onPointerDownCapture={() => bringWindowToFront(id)}
+                    style={{
+                      left: `${rect.x}px`,
+                      top: `${rect.y}px`,
+                      width: `${rect.width}px`,
+                      height: `${rect.height}px`,
+                      zIndex: rect.zIndex,
+                    }}
+                    className="fixed flex flex-col shadow-[0_24px_64px_rgba(0,0,0,0.82)] rounded-xl"
+                  >
+                    {render()}
+                    <FloatingEdgeHandles
+                      onStartResize={(dir, e) => startFloatingResize(id, dir, e)}
+                    />
+                  </div>
+                ) : null
+              )}
+            </>
+          );
+        })()
       ) : (
         /* Floating Notch Active -> Workspace Desktop accessible underneath */
         <main className="relative z-10 flex-1 pt-10">
@@ -4637,13 +7112,48 @@ export default function App() {
       )}
 
       {/* CIRCUIT NODE SUBSYSTEM MODAL (MEMORY / SKILLS / CHARACTER / SETTING) */}
-      {activeCircuitPanel && (
+      {activeCircuitPanel && circuitModalWindowState === 'minimized' && (
+        <div className="fixed bottom-4 left-64 z-40 flex items-center gap-2 px-3 py-2 rounded-xl bg-[#080F17]/95 border border-cyan-400/35 shadow-[0_12px_36px_rgba(0,0,0,0.75)] backdrop-blur-md text-xs text-slate-100">
+          <button
+            type="button"
+            onClick={() => setCircuitModalWindowState('normal')}
+            className="font-mono text-[11px] text-cyan-300 hover:text-white uppercase tracking-wider"
+            title="Restore Panel"
+          >
+            {activeCircuitPanel}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCircuitModalWindowState('maximized')}
+            title="Maximize Panel"
+            className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white"
+          >
+            <Maximize2 className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveCircuitPanel(null)}
+            title="Close Panel"
+            className="p-1 rounded hover:bg-rose-500/80 text-slate-300 hover:text-white"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {activeCircuitPanel && circuitModalWindowState !== 'minimized' && (
         <div
-          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
+          className={`fixed inset-0 z-40 bg-black/75 backdrop-blur-md flex items-center justify-center ${
+            circuitModalWindowState === 'maximized' ? 'p-2' : 'p-4 sm:p-6'
+          }`}
           onClick={() => setActiveCircuitPanel(null)}
         >
           <div
-            className="w-full max-w-6xl max-h-[88vh] bg-[#080F17] border border-cyan-500/25 rounded-2xl overflow-hidden flex flex-col shadow-2xl"
+            className={`bg-[#080F17] border border-cyan-500/25 flex flex-col shadow-2xl overflow-hidden ${
+              circuitModalWindowState === 'maximized'
+                ? 'w-[calc(100vw-1rem)] h-[calc(100vh-1rem)] rounded-xl'
+                : 'w-full max-w-6xl max-h-[88vh] rounded-2xl'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-6 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
@@ -4660,13 +7170,38 @@ export default function App() {
                           : 'SYSTEM SETTINGS & FACE LOCK'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveCircuitPanel(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCircuitModalWindowState('minimized')}
+                  title="Minimize"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCircuitModalWindowState((w) => (w === 'maximized' ? 'normal' : 'maximized'))
+                  }
+                  title={circuitModalWindowState === 'maximized' ? 'Restore' : 'Maximize'}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                >
+                  {circuitModalWindowState === 'maximized' ? (
+                    <Minimize2 className="w-4 h-4" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveCircuitPanel(null)}
+                  title="Close"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/5"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto">
@@ -4675,6 +7210,60 @@ export default function App() {
                   appName={effectiveAppName}
                   memories={memories}
                   memoryPaused={settings.memoryPaused}
+                  emotionalMemories={emotionalMemories}
+                  emotionalMemoryEnabled={
+                    settings.emotionEngine?.emotionalMemoryEnabled ?? true
+                  }
+                  onToggleEmotionalMemory={() =>
+                    setSettings((s) => ({
+                      ...s,
+                      emotionEngine: {
+                        ...normalizeEmotionEngineSettings(s.emotionEngine),
+                        emotionalMemoryEnabled: !(
+                          s.emotionEngine?.emotionalMemoryEnabled ?? true
+                        ),
+                      },
+                    }))
+                  }
+                  onAddEmotionalMemory={(
+                    kind: EmotionalMemoryKind,
+                    content: string,
+                    emotionTag = 'affection' as const
+                  ) => {
+                    const nowIso = new Date().toISOString();
+                    setEmotionalMemories((prev) => [
+                      {
+                        id: makeUniqueId('emem'),
+                        kind,
+                        content,
+                        emotionTag,
+                        moodTag: emotionalStateRef.current.currentMood,
+                        importance: 4,
+                        source: 'user',
+                        createdAt: nowIso,
+                        updatedAt: nowIso,
+                      },
+                      ...prev,
+                    ]);
+                  }}
+                  onEditEmotionalMemory={(id: string, content: string) => {
+                    const nowIso = new Date().toISOString();
+                    setEmotionalMemories((prev) =>
+                      prev.map((m) =>
+                        m.id === id ? { ...m, content, updatedAt: nowIso } : m
+                      )
+                    );
+                  }}
+                  onDeleteEmotionalMemory={(id: string) => {
+                    setEmotionalMemories((prev) => prev.filter((m) => m.id !== id));
+                  }}
+                  onClearSessionEmotionalContext={() => {
+                    setEmotionalMemories((prev) => prev.filter((m) => !m.sessionScoped));
+                    const reset = createInitialEmotionalState(emotionSettingsRef.current);
+                    emotionalStateRef.current = reset;
+                    setEmotionalState(reset);
+                  }}
+                  onClearAllEmotionalMemories={() => setEmotionalMemories([])}
                   dailyPicks={dailyPicks}
                   loadingPicks={loadingPicks}
                   dailyBriefing={dailyBriefing}
@@ -4994,6 +7583,10 @@ export default function App() {
       {/* HIDDEN-UNTIL-COMMAND FLOATING NOVA DESKTOP BROWSER POPUP */}
       <NovaBrowser
         isOpen={browserOpen}
+        windowMode={browserWindowState}
+        onWindowModeChange={setBrowserWindowState}
+        magneticSnapEnabled={workspaceLayout.magneticSnapEnabled}
+        onMagneticGuideChange={setSnapGuide}
         tabs={browserTabs}
         activeTabId={activeBrowserTabId}
         commandTrigger={browserCmdTrigger}
@@ -5047,18 +7640,29 @@ export default function App() {
               prev.map((t) => (t.id === tabId ? { ...t, title: cleanTitle.slice(0, 80) } : t))
             );
           }}
+          onSyncEngineTab={syncEngineTabState}
+          onOpenEnginePopupTab={openEnginePopupTab}
+          onRequestReaderSummary={(tabId, url, siteMode, q) => void loadReaderSummary(tabId, url, siteMode, q)}
           onSearchYouTube={(q) => playYouTubeInNovaBrowser(q)}
           onSelectYouTubeVideo={(videoId, title) => {
+            const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
             setBrowserTabs((prev) =>
-              prev.map((t) =>
-                t.id === activeBrowserTabId
-                  ? {
-                      ...t,
-                      activeVideoId: videoId,
-                      title: title ? `YouTube: ${title}` : t.title,
-                    }
-                  : t
-              )
+              prev.map((t) => {
+                if (t.id !== activeBrowserTabId) return t;
+                const nextHistory =
+                  t.history[t.historyIndex] !== watchUrl
+                    ? [...t.history.slice(0, t.historyIndex + 1), watchUrl]
+                    : t.history;
+                return {
+                  ...t,
+                  url: watchUrl,
+                  activeVideoId: videoId,
+                  engineActive: true,
+                  title: title ? `YouTube: ${title}` : t.title,
+                  history: nextHistory,
+                  historyIndex: nextHistory.length - 1,
+                };
+              })
             );
           }}
           onBack={() => {
@@ -5117,6 +7721,8 @@ export default function App() {
       <StudioModal
         open={studioOpen}
         activeTab={studioTab}
+        windowState={studioWindowState}
+        onWindowStateChange={setStudioWindowState}
         authUser={authUser}
         onChangeTab={setStudioTab}
         onClose={() => setStudioOpen(false)}

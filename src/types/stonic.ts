@@ -1,3 +1,22 @@
+export type {
+  DetectedUserEmotionCue,
+  EmotionCategoryId,
+  EmotionDefinition,
+  EmotionEngineSettings,
+  EmotionIntensityBand,
+  EmotionalMemoryItem,
+  EmotionalMemoryKind,
+  EmotionalState,
+  EmojiUsageLevel,
+  HumanEmotionId,
+  MayaMood,
+  MayaVoiceTimbre,
+  SecondaryEmotionEntry,
+  VoiceEmotionTone,
+  VoiceExpressionSettings,
+} from './emotion';
+import type { EmotionEngineSettings } from './emotion';
+
 export type NavTab = 'hud' | 'workspace' | 'memory' | 'settings';
 
 export type PersonaId = 'gf' | 'jarvis';
@@ -5,6 +24,8 @@ export type PersonaId = 'gf' | 'jarvis';
 export type ChatModelTier = 'fast' | 'general' | 'complex' | 'deep';
 
 export type StudioTab = 'image' | 'video' | 'music' | 'scenes3d' | 'maps' | 'game';
+
+export type WindowState = 'normal' | 'maximized' | 'minimized';
 
 export interface MapsPlaceResult {
   id: string;
@@ -57,6 +78,9 @@ export interface ExecutedAction {
     | 'close_app'
     | 'play_media'
     | 'create_folder'
+    | 'create_file'
+    | 'delete_item'
+    | 'window_control'
     | 'find_file'
     | 'send_message'
     | 'save_memory'
@@ -103,6 +127,61 @@ export interface BrowserTab {
   error?: string;
   history: string[];
   historyIndex: number;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  zoomFactor?: number;
+  engineActive?: boolean;
+  lastSavedAt?: string;
+  faviconUrl?: string;
+}
+
+export interface BrowserDownloadItem {
+  id: string;
+  tabId: string;
+  filename: string;
+  url: string;
+  totalBytes: number;
+  receivedBytes: number;
+  state: 'in_progress' | 'completed' | 'failed' | 'canceled';
+  createdAt: string;
+  error?: string;
+}
+
+export interface BrowserHistoryEntry {
+  id: string;
+  url: string;
+  title: string;
+  visitedAt: string;
+  faviconUrl?: string;
+}
+
+export interface BrowserContextMenuInfo {
+  tabId: string;
+  x: number;
+  y: number;
+  clientX: number;
+  clientY: number;
+  linkUrl?: string;
+  imageUrl?: string;
+  mediaUrl?: string;
+  selectionText?: string;
+  isEditable?: boolean;
+  pageUrl?: string;
+  pageTitle?: string;
+}
+
+export interface BrowserDialogRequest {
+  dialogId: string;
+  tabId: string;
+  dialogType: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  defaultValue?: string;
+}
+
+export interface BrowserFileChooserRequest {
+  chooserId: string;
+  tabId: string;
+  multiple: boolean;
 }
 
 export interface VisualDiagram {
@@ -189,6 +268,17 @@ export type AvatarExpression = 'neutral' | 'happy' | 'confused' | 'listening' | 
 
 export type CircuitPanelId = 'memory' | 'skills' | 'character' | 'setting' | 'devices' | null;
 
+export type SpeakerType = 'owner' | 'guest';
+
+export interface VoicePrintProfile {
+  enrolledAt: string;
+  sampleCount: number;
+  pitchHz: number;
+  zcr: number;
+  spectralCentroid: number;
+  bandRatios: number[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'proactive';
@@ -199,6 +289,9 @@ export interface ChatMessage {
   imagePreview?: string;
   senderName?: string;
   personaId?: PersonaId;
+  isStreaming?: boolean;
+  speakerType?: SpeakerType;
+  speakerName?: string;
 }
 
 export interface DailyPick {
@@ -242,6 +335,8 @@ export interface VoiceCommandEntry {
   mode: 'ptt-hold' | 'ptt-toggle' | 'continuous' | 'wake-word' | 'live';
   language: 'en-US' | 'bn-BD';
   timestamp: string;
+  speakerType?: SpeakerType;
+  speakerName?: string;
 }
 
 export type DevicePlatform = 'windows' | 'android' | 'mobile-pwa';
@@ -342,6 +437,41 @@ export interface NovaSettings {
   homeAssistantToken: string;
   autoCameraWithLive: boolean;
   alwaysAskQuestions: boolean;
+  jarvisVoiceId?: string;
+  mayaVoiceId?: string;
+  voicePrint?: VoicePrintProfile | null;
+  autoSpeakerDetection?: boolean;
+  emotionEngine?: EmotionEngineSettings;
 }
 
 export type StonicSettings = NovaSettings;
+
+export type WorkspaceWindowId = 'world' | 'visual' | 'tasks' | 'chat';
+
+export interface FloatingWindowRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  zIndex: number;
+}
+
+export interface WorkspaceLayoutState {
+  magneticSnapEnabled: boolean;
+  gridSize: number;
+  leftWidthPct: number;
+  rightWidthPct: number;
+  visualSplitPct: number;
+  bottomRowHeightPct: number;
+  detached: Partial<Record<WorkspaceWindowId, FloatingWindowRect>>;
+}
+
+export interface SnapGuideState {
+  active: boolean;
+  gridSize: number;
+  previewRect?: { x: number; y: number; width: number; height: number } | null;
+  verticalLines: number[];
+  horizontalLines: number[];
+  snapLabel?: string;
+}
+
